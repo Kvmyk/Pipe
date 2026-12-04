@@ -153,3 +153,16 @@ def test_date_arguments(cmd, expected):
 def test_routine_compose_and_systemctl_still_routine():
     assert autonomy.command_reason("docker compose up -d") == ""
     assert autonomy.command_reason("systemctl --no-pager restart cron") == ""
+
+
+def test_gitfile_write_asks(monkeypatch, tmp_path):
+    from backend.config import settings
+    monkeypatch.setattr(settings, "WORKSPACE_AUTONOMY", True)
+    monkeypatch.setattr(settings, "WORKSPACE_DIR", str(tmp_path))
+    gitfile = str(tmp_path / "repo" / ".git")          # `gitdir: /elsewhere` = obcy config
+    assert autonomy.path_reason("/srv/app/.git") == autonomy._why("startup")
+    assert file_ops.startup_file_warning("/srv/app/.git")
+    assert not file_ops.workspace_write(gitfile, gitfile)
+    ordinary = str(tmp_path / "repo" / ".gitignore")
+    assert file_ops.workspace_write(ordinary, ordinary)
+    assert autonomy.path_reason("/srv/app/.gitignore") == ""
