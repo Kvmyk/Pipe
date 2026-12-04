@@ -25,6 +25,15 @@ TIMEOUT_SECONDS: int = 30
 MAX_OUTPUT_BYTES: int = 2_000_000
 
 
+async def _read_output(stream: asyncio.StreamReader) -> bytearray:
+    prefix = bytearray()
+    while chunk := await stream.read(64 * 1024):
+        remaining = MAX_OUTPUT_BYTES - len(prefix)
+        if remaining:
+            prefix.extend(chunk[:remaining])
+    return prefix
+
+
 async def execute(cmd: str, cwd: str | None = None, timeout: float | None = None) -> tuple[str, str, int]:
     """
     Wykonuje komendę shell lokalnie w określonym katalogu.
@@ -50,8 +59,8 @@ async def execute(cmd: str, cwd: str | None = None, timeout: float | None = None
             start_new_session=True,  # wlasna grupa procesow — timeout zabija tez dzieci powloki
         )
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
+            stdout_bytes, stderr_bytes, _ = await asyncio.wait_for(
+                asyncio.gather(_read_output(proc.stdout), _read_output(proc.stderr), proc.wait()),
                 timeout=limit,
             )
         except asyncio.TimeoutError:
@@ -71,8 +80,6 @@ async def execute(cmd: str, cwd: str | None = None, timeout: float | None = None
                 tr(f"Timeout: komenda przekroczyła {int(limit)} sekund", f"Timeout: the command exceeded {int(limit)} seconds"),
                 124,
             )
-        stdout_bytes = stdout_bytes[:MAX_OUTPUT_BYTES]
-        stderr_bytes = stderr_bytes[:MAX_OUTPUT_BYTES]
 
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")
@@ -92,7 +99,11 @@ async def execute(cmd: str, cwd: str | None = None, timeout: float | None = None
         return "", tr(f"Błąd wykonania: {exc}", f"Execution error: {exc}"), 1
 
 
-async def read_file(path: str) -> str:
+async def read_file(path: str, max_chars: int = 2_000_000) -> str:
+    return await asyncio.to_thread(_read_file_prefix, path, max_chars)
+
+
+def _read_file_prefix(path: str, max_chars: int) -> str:
     """
     Odczytuje zawartość pliku.
 
@@ -114,7 +125,13 @@ async def read_file(path: str) -> str:
         raise ValueError(tr(f"Ścieżka nie wskazuje na plik: {path}", f"Path is not a file: {path}"))
 
     try:
-        return file_path.read_text(encoding="utf-8", errors="replace")
+        with file_path.open(encoding="utf-8", errors="replace") as stream:
+            content = stream.read(max_chars + 1)
+        if len(content) > max_chars:
+            return content[:max_chars] + tr(
+                "\n[... pokazano poczatek pliku - uzyj tail/grep ...]",
+                "\n[... showing the start of the file - use tail/grep ...]")
+        return content
     except PermissionError:
         raise PermissionError(tr(f"Brak uprawnień do odczytu: {path}", f"No permission to read: {path}"))
     except OSError as exc:

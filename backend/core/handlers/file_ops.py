@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncGenerator
 
-from backend.core import audit, executor, runtime, safety
+from backend.core import audit, autonomy, executor, runtime, safety
 from backend.core.events import Event, Progress
 from backend.core.handlers.common import reply
 from backend.core.memory import REDACTION_MARK
@@ -46,12 +46,8 @@ def checked_local(local: str) -> tuple[str | None, str]:
 async def _read_for_model(session: Session, local: str, host: str) -> str:
     """Tresc pliku dla modelu (po stronie agenta i tak przechodzi przez redakcje sekretow)."""
     try:
-        content = await executor.read_file(local)
+        content = await executor.read_file(local, MAX_READ_CHARS)
         await audit.log_file_read(session.interface, host)
-        if len(content) > MAX_READ_CHARS:
-            content = content[:MAX_READ_CHARS] + tr(
-                f"\n[... plik ma {len(content)} znakow, pokazano poczatek — uzyj tail/grep ...]",
-                f"\n[... the file has {len(content)} characters, showing the beginning — use tail/grep ...]")
         return content if content else tr("(plik jest pusty)", "(the file is empty)")
     except FileNotFoundError:
         return tr(f"Blad: plik nie istnieje: {host}", f"Error: file does not exist: {host}")
@@ -165,12 +161,14 @@ async def handle_write_file(
         return
 
     # Zapis pliku zawsze wymaga potwierdzenia — pokazujemy uzytkownikowi, CO sie zmieni
-    plan = await safety.plan_for_write(runtime.to_host(local))
+    warning = startup_file_warning(host) or startup_file_warning(real_host)
+    plan = await safety.plan_for_write(real_host)
     session.pending_confirmation = ConfirmationRequest(
         tool_call_id=tool_call.id,
         tool_name="write_file",
         command=f"write_file(path={host}, content=<{len(content)} znakow>)",
         classification="confirm",
+        auto=False if warning or autonomy.is_secret_path(host) else None,
         file_path=local,
         file_content=content,
         plan=plan,
@@ -179,7 +177,6 @@ async def handle_write_file(
     message = [tr(f"[POTWIERDZ] Zapis pliku {as_code(host)} ({len(content)} znakow, {lines} linii)",
                   f"[POTWIERDZ] Writing the file {as_code(host)} ({len(content)} characters, {lines} lines) "
                   "requires confirmation")]
-    warning = startup_file_warning(host) or startup_file_warning(runtime.to_host(local))
     if warning:
         message.append(tr(f"UWAGA: {warning}", f"WARNING: {warning}"))
     message.append(preview_change(local, content))
@@ -203,7 +200,7 @@ def workspace_write(host: str, real_host: str) -> bool:
         return False
     cfg = _workspace_config()
     return (projects.inside_workspace(cfg, host) and projects.inside_workspace(cfg, real_host)
-            and not startup_file_warning(host) and not startup_file_warning(real_host))
+            and not any(autonomy.is_secret_path(p) or startup_file_warning(p) for p in (host, real_host)))
 
 
 # Pliki uruchamiane automatycznie przy logowaniu/starcie — zapis = trwaly backdoor.
