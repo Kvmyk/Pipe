@@ -376,9 +376,56 @@ class TestSocketDirs:
         target = tmp_path / "run" / "pipe"
         sockdir.ensure_private_dir(str(target))
         assert stat.S_IMODE(target.stat().st_mode) == 0o700
-        os.chmod(target, 0o755)
+        os.chmod(target, 0o755)                 # istniejacy katalog: przyjety, ale prawa zostaja jak byly
         sockdir.ensure_private_dir(str(target))
-        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    def test_existing_parent_is_never_chmodded(self, tmp_path, monkeypatch):
+        """AGENT_SOCKET=/run/x.sock nie moze zmienic praw /run hosta (chmod 0700 psul system w trybie native)."""
+        from backend.core import sockdir
+
+        calls = []
+        real_chmod = os.chmod
+        monkeypatch.setattr(os, "chmod", lambda p, m, *a, **k: (calls.append(str(p)), real_chmod(p, m, *a, **k)))
+        root_dir = "/usr" if os.stat("/usr").st_uid == 0 else str(tmp_path)    # istniejacy katalog roota, 0755
+        before = stat.S_IMODE(os.stat(root_dir).st_mode)
+        sockdir.ensure_private_dir(root_dir)
+        sockdir.prepare_socket(os.path.join(root_dir, "pipe-test-nonexistent.sock"))
+        assert calls == [] and stat.S_IMODE(os.stat(root_dir).st_mode) == before
+        shared = tmp_path / "run"
+        shared.mkdir(mode=0o755)
+        os.chmod(shared, 0o755)
+        calls.clear()
+        sockdir.prepare_socket(str(shared / "vps-agent.sock"))
+        assert calls == [] and stat.S_IMODE(shared.stat().st_mode) == 0o755
+        sockdir.ensure_private_dir(str(shared / "pipe"))      # nowy katalog — jedyny, ktoremu Pipe ustawia prawa
+        assert stat.S_IMODE((shared / "pipe").stat().st_mode) == 0o700
+
+    def test_group_or_other_writable_dir_is_refused(self, tmp_path):
+        from backend.core import sockdir
+
+        for mode in (0o770, 0o757):
+            loose = tmp_path / f"loose-{mode:o}"
+            loose.mkdir()
+            os.chmod(loose, mode)
+            with pytest.raises(sockdir.UnsafeSocketDir):
+                sockdir.ensure_private_dir(str(loose))
+            with pytest.raises(sockdir.UnsafeSocketDir):
+                sockdir.prepare_socket(str(loose / "a.sock"))
+            assert stat.S_IMODE(loose.stat().st_mode) == mode           # odmowa, bez poprawiania praw
+        sticky = tmp_path / "sticky"
+        sticky.mkdir()
+        os.chmod(sticky, 0o1777)                                        # wspolny katalog typu /tmp: samo gniazdo 0600
+        sockdir.prepare_socket(str(sticky / "a.sock"))
+        assert stat.S_IMODE(sticky.stat().st_mode) == 0o1777
+
+    def test_symlinked_socket_parent_is_refused(self, tmp_path):
+        from backend.core import sockdir
+
+        (tmp_path / "real").mkdir(mode=0o700)
+        os.symlink(tmp_path / "real", tmp_path / "link")
+        with pytest.raises(sockdir.UnsafeSocketDir):
+            sockdir.prepare_socket(str(tmp_path / "link" / "vps-agent.sock"))
 
     def test_symlinked_dir_is_refused(self, tmp_path):
         from backend.core import sockdir
@@ -393,6 +440,8 @@ class TestSocketDirs:
 
         (tmp_path / "pipe-web").mkdir(mode=0o700)
         real = os.geteuid()
+        if real == 0:
+            pytest.skip("katalog roota jest przyjmowany — obcego wlasciciela nie da sie udac jako root")
         monkeypatch.setattr(os, "geteuid", lambda: real + 1)        # katalog zalozony "przez kogos innego"
         with pytest.raises(sockdir.UnsafeSocketDir):
             sockdir.ensure_private_dir(str(tmp_path / "pipe-web"))
@@ -423,6 +472,8 @@ class TestSocketDirs:
         hijacked.mkdir(parents=True)
         monkeypatch.setattr(webpublic, "SOCKET_DIR", str(hijacked))
         real = os.geteuid()
+        if real == 0:
+            pytest.skip("katalog roota jest przyjmowany — obcego wlasciciela nie da sie udac jako root")
         monkeypatch.setattr(os, "geteuid", lambda: real + 1)
         state = webpublic.State(host="pipe.example", port=443)
         with pytest.raises(sockdir.UnsafeSocketDir):

@@ -580,7 +580,7 @@ async def start_bridge(state: State, backend_socket: str, publish: Callable[[dic
     await stop_bridge()
     parent = os.path.dirname(os.path.abspath(SOCKET_DIR))
     if not sockdir._shared_sticky(parent):
-        sockdir.ensure_private_dir(parent)          # /run/pipe: tez wlasciciel = Pipe, bez dowiazan
+        sockdir.ensure_private_dir(parent)          # /run/pipe: nowy -> 0700; istniejacy tylko sprawdzany
     path = socket_path()
     sockdir.prepare_socket(path)                    # SOCKET_DIR 0700 wlasciciela, stare gniazdo usuniete
     _state = state
