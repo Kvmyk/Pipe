@@ -64,13 +64,15 @@ logs"*, and Pipe sees it through on its own. Projects live in one host directory
 | `clone` | `git clone --depth 1` from an https or `git@` address (the server's SSH key); no hooks, submodules, LFS; a repository that is too big (`PROJECT_MAX_MB`) is removed | no |
 | `inspect` | what it is and how to run it -- without a model: compose, Dockerfile, Node, Python (Django, FastAPI, Flask, Streamlit), Go, PHP, a static site; ports, needed variables, README and AGENTS.md | no |
 | writing files | `write_file` in the workshop directory (e.g. a Dockerfile, a script) | no |
-| `exec` | a command in a one-off container: only the project directory as `/work`, no `docker.sock` and no privileges (`--cap-drop ALL`, `no-new-privileges`), memory, process and time limits | no* |
+| `exec` | a command in a one-off container: only the project directory as `/work`, no `docker.sock`, no privileges (`--cap-drop ALL`, `no-new-privileges`) and no network, memory, process and time limits | no* (with the network: **yes**) |
 | `run` | a long-running service: container `pipe-<name>` (or compose project `pipe-<name>`), the port on `127.0.0.1` only | no -- the plan and progress show in the conversation |
 | `logs`, `stop`, `start`, `pull` | logs, stopping, resuming, `git pull --ff-only` | no |
 | `remove` | the directory, containers and the built image | **yes** |
 
 \* After reading content from outside (the README of a cloned repository, a web page) Pipe asks for approval of `exec`
-until your next message -- like YOLO: text from someone else's repository cannot run code by itself.
+until your next message -- like YOLO: text from someone else's repository cannot run code by itself. A command that
+needs the network (`npm install`, `pip install`) runs with `network: true` and always asks, because code from the
+repository could send data anywhere.
 
 - Code from a repository never runs in Pipe's process or container (that is where `docker.sock` is). It is installed
   and run in containers -- no Node.js, Python or libraries pile up on the server.
@@ -388,7 +390,8 @@ Every request to the provider (conversation, workers, routines, VIBE) is counted
 Pipe makes routine changes itself: restarting and reloading services, `docker compose up -d`, config edits,
 packages from the system repository, `git pull`. They go through the same plan as a change after YES, and the
 conversation shows them marked *without asking*. It always asks about deleting data, access to the server (SSH,
-users, firewall), autostart (cron, systemd), code and commands it does not recognise -- the full list:
+users, firewall), autostart (cron, systemd), system files in `/etc` other than web server config (`/etc/hosts`
+too), code and commands it does not recognise -- the full list:
 `docs/security.md` (*Autonomy*). `AUTONOMY=0` brings back the question for every change.
 
 Every change gets a **plan** -- for important ones shown in the confirmation before you press YES:
@@ -700,7 +703,10 @@ Groq `whisper-large-v3-turbo` or a local faster-whisper); `STT_*` always takes p
 - Telegram: `TELEGRAM_ALLOWED_USER_IDS` (admins) and `TELEGRAM_VIEWER_IDS` (read only, with `AGENT_VIEWER_TOKEN`).
 - CLI and other clients: a separate, revocable token per person or laptop:
   `python3 -m backend.tokens add laptop-kuba --role admin`, `list`, `revoke laptop-kuba`.
-- The backend enforces roles. A session belongs to the token that created it.
+- The backend enforces roles. A session belongs to the token that created it. A viewer's interface is tied to its
+  token, so it cannot act as another user; viewers see only their own reminders.
+- Without any token the backend is open to whoever reaches the port (fine behind an SSH tunnel). Once you have added
+  a client token, revoking the last one does not open it again (`DATA_DIR/tokens.closed`).
 
 ---
 
@@ -794,6 +800,8 @@ already point to the server). The port is 443, and when it is taken (e.g. by ngi
 **On mikr.us** Pipe recognises the server (the `/klucz_api` file) and uses mikr.us subdomains: the page listens on
 IPv6 and mikr.us itself gives the address `https://<server>-7443.mikrus.cloud` with a certificate. Nothing to open or
 sign up for, the address does not change, and traffic goes through nobody but mikr.us. To force it: `/web on mikrus`.
+Pipe takes the client address from the connection; to see the real addresses behind the mikr.us proxy, set
+`WEB_TRUSTED_PROXIES` to its networks in `backend/.env`.
 
 **When the provider lets no traffic in on 80/443** (other servers on a shared address, a home server
 behind a router, a cloud panel with blocked ports), no certificate can be issued. Pipe checks this itself: if the
@@ -867,7 +875,9 @@ computer, on Windows and macOS it works in its own Docker Desktop container, `ba
 runs `install-server.sh` without questions (without a model; you add the API key on the page afterwards). If Pipe
 is already installed on that server, in any directory, the wizard connects to it instead of installing a second
 one. The
-password stays in the `pipe web` process: it doesn't go to disk, to the backend or to the model. After a password
+password stays in the `pipe web` process: it doesn't go to disk, to the backend or to the model. For a server you
+haven't connected to before the page shows the SSH host key fingerprint and sends the password only after you
+confirm it (compare it with your provider's panel or the server console). After a password
 login Pipe adds its own key on the server (`~/.pipe/keys`) and uses it from then on. The connection is saved in
 `~/.pipe/app.json`, so the next `pipe web` and plain `pipe` connect on their own. The wizard comes back with
 `pipe web --setup` or by clicking the server address in the header.
@@ -962,13 +972,14 @@ Your own server, outside the catalog:
 /mcp                      # list and state;  /mcp remove github;  /mcp reload
 ```
 
-Or in a conversation: *"connect the GitHub MCP server"* -- then one YES with a preview of what Pipe will run.
+Or in a conversation: *"connect the GitHub MCP server"* -- then one YES with a preview of what Pipe will run (with
+every header and variable; replacing a server shows the old and new definition).
 
 | | |
 |---|---|
 | Where it runs | `npx`, `uvx` and a Docker image (including `docker run ...` from other apps' `.mcp.json`) -- always in a separate container: no server files, no `docker.sock`, no privileges (`--cap-drop ALL`, user `nobody`), memory and process limits. The server sees only the network. HTTP servers -- at the given address |
 | Secrets | only as `${MCP_NAME}` entered in the `/mcp` window or in `backend/.env` (e.g. `MCP_GITHUB_TOKEN=...`) -- do not type the token in the chat; it reaches the container as a variable, never in the arguments |
-| Approvals | a tool the server marks as a read -- without asking; any other -- a YES with the arguments shown |
+| Approvals | a tool the server marks as a read -- one YES the first time, then without asking until the server changes that tool's definition; any other -- a YES with the arguments shown on every call |
 | Model tokens | the server's tools are the group `mcp:<name>`, loaded on demand: an ordinary conversation does not send them, a message naming the server (*"on github..."*) turns them on |
 | Result | outside content: YOLO is off for this turn; an argument with a secret does not go to the server |
 | Observe mode, viewer | read tools only; a new server cannot be added |
@@ -1002,7 +1013,8 @@ outside the search results, private network, pausing YOLO) are described in [Sec
 Type `/update` (in Polish `/aktualizuj`) or tell the agent "update yourself"; `/update check` only shows the versions
 and whether a newer one exists. The agent checks the remote repository and starts a separate
 helper container that runs `git pull --ff-only` in the install directory and swaps Pipe's services for the signed
-release image from GHCR (or, when there is none, rebuilds them: `docker compose up -d --build`). A separate container is needed because the agent can't replace the container it
+release image from GHCR (or, when there is none, rebuilds them: `docker compose up -d --build`). The image's
+cosign signature is checked first and Pipe starts the verified digest; a bad signature stops the update. A separate container is needed because the agent can't replace the container it
 runs in; the process would die halfway.
 
 - The backend is unavailable for a minute or a few. The conversation comes back after the restart (sessions are kept

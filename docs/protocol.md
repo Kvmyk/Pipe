@@ -5,7 +5,7 @@ Pipe v0.51.0
 ## Overview
 
 The backend listens on both at once:
-1. A Unix socket (`/tmp/vps-agent.sock`) -- for clients on the same server (the Telegram bot)
+1. A Unix socket (`/run/pipe/vps-agent.sock`) -- for clients on the same server (the Telegram bot)
 2. TCP `127.0.0.1:7379` -- for an SSH tunnel from a laptop (CLI)
 
 Communication uses a simple JSON lines protocol (one JSON line = one message).
@@ -287,7 +287,7 @@ import asyncio
 import json
 
 async def chat_with_agent(message: str, session_id: str) -> list[dict]:
-    reader, writer = await asyncio.open_unix_connection("/tmp/vps-agent.sock", limit=32 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection("/run/pipe/vps-agent.sock", limit=32 * 1024 * 1024)
 
     request = {"message": message, "session_id": session_id, "interface": "my-client"}
     writer.write(json.dumps(request).encode() + b"\n")

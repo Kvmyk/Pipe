@@ -20,7 +20,7 @@ contributions are:
 ## Development
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt -r clients/telegram/requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r backend/requirements-dev.txt -r clients/telegram/requirements.txt
 .venv/bin/python -m pytest backend/tests/ -q          # everything must pass
 python3 sandbox/run.py self-test                      # if you touched sandbox/ (needs Docker)
 ```

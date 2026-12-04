@@ -104,7 +104,7 @@ Alertmanager, Grafana, Uptime Kuma and GitHub and starts looking into the cause 
 
 **Sets things up and writes code by itself.** It keeps projects in one directory on the server
 (`/root/pipe-workspace`). There it clones repositories, writes scripts and runs them without asking, but always in a
-separate container with no access to the rest of the server, so no Node.js or Python piles up on the host. It asks
+separate container with no access to the rest of the server or the network (installing packages asks first), so no Node.js or Python piles up on the host. It asks
 before putting something up for good, and that deployment can be undone too.
 
 **Saves tokens.** Alerts, suggestions, the morning report, `/status` and `/cleanup` don't use the model at all. When
@@ -140,7 +140,7 @@ git clone https://github.com/Kvmyk/pipe && cd pipe
 sudo bash scripts/install-server.sh
 ```
 
-The installer pulls a ready image from ghcr.io, signed at release (with `--build` it builds it on the server from
+The installer pulls a ready image from ghcr.io, signed at release, and checks the signature before starting it (with `--build` it builds it on the server from
 source). Without Docker: `sudo bash scripts/install-server.sh --mode native`.
 
 You can also choose "No model": Pipe watches the server, sends alerts and reports, works as an MCP gateway and

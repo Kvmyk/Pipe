@@ -41,6 +41,8 @@ Threat model and every safeguard: [docs/security.md](docs/security.md) (in Polis
 
 Images in `ghcr.io/kvmyk/pipe` and `ghcr.io/kvmyk/pipe-telegram` are built and signed (cosign, keyless) by
 `.github/workflows/release.yml`. The verification command is in the notes of every GitHub release.
+`scripts/install-server.sh` and `/update` check the signature themselves and run the verified digest; a bad
+signature stops them (`PIPE_SKIP_IMAGE_VERIFY=1` turns the check off).
 
 ## Zgłaszanie podatności
 
@@ -82,5 +84,7 @@ Model zagrożeń i wszystkie zabezpieczenia: [docs/pl/security.md](docs/pl/secur
 
 Obrazy z `ghcr.io/kvmyk/pipe` i `ghcr.io/kvmyk/pipe-telegram` buduje i podpisuje (cosign, bez kluczy) workflow
 `.github/workflows/release.yml`. Polecenie do weryfikacji jest w notatkach każdego wydania na GitHubie.
+`scripts/install-server.sh` i `/aktualizuj` same sprawdzają podpis i uruchamiają zweryfikowany digest; zły podpis
+je przerywa (`PIPE_SKIP_IMAGE_VERIFY=1` wyłącza sprawdzanie).
 
 ---

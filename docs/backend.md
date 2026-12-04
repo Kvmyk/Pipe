@@ -278,7 +278,7 @@ docker logs vps-agent --tail 20
 
 You should see:
 ```
-[VPS Agent] Unix socket : /tmp/vps-agent.sock
+[VPS Agent] Unix socket : /run/pipe/vps-agent.sock
 [VPS Agent] TCP         : 0.0.0.0:7379 (localhost only — use an SSH tunnel)
 [VPS Agent] Provider    : Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai/)
 [VPS Agent] Model       : gemini-3.8-flash

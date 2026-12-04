@@ -94,7 +94,8 @@ can send images and text but not files to be saved. Details: [Attachments](featu
 
 - `TELEGRAM_ALLOWED_USER_IDS` -- admins: everything, including YES/NO and `/undo`.
 - `TELEGRAM_VIEWER_IDS` -- read only: conversation, diagnosis, reports, charts and alerts; no YES/NO buttons and no
-  `/undo`. Needs `AGENT_VIEWER_TOKEN` in `clients/telegram/.env` and the same one in `backend/.env`. The backend
+  `/undo`. Needs `AGENT_VIEWER_TOKEN` in `clients/telegram/.env` and the same one in `backend/.env`; it must be
+  different from `AGENT_TOKEN`, otherwise viewers get a message that read-only access is off. The backend
   enforces roles itself: even if the bot made a mistake, a change with a viewer token would not run.
 
 ## Diagrams
@@ -135,7 +136,7 @@ Formatting code: `clients/telegram/tg_format.py`.
 
 - Python 3.11+
 - A running backend (`docker-compose up -d` in `backend/`)
-- Access to the Unix socket `/tmp/vps-agent.sock`
+- Access to the Unix socket `/run/pipe/vps-agent.sock`
 - A Telegram bot token (from @BotFather: https://t.me/botfather)
 
 ## Configuration
@@ -162,7 +163,7 @@ Edit `.env`:
 ```env
 TELEGRAM_BOT_TOKEN=1234567890:ABCxyz...
 TELEGRAM_ALLOWED_USER_IDS=123456789
-AGENT_SOCKET=/tmp/vps-agent.sock
+AGENT_SOCKET=/run/pipe/vps-agent.sock
 
 # Must be identical to AGENT_TOKEN in backend/.env.
 # Leave empty if the backend doesn't require a token.
@@ -200,6 +201,14 @@ The full list is below (the *Commands* section). You can also just write, for ex
 
 The bot stays silent for users outside the whitelist: it doesn't answer any message. That way it doesn't reveal its
 existence to unauthorized people.
+
+It works only in a private chat: in a group it answers nothing, even to an admin, so other members never see
+answers or buttons. Link previews are off, and links in answers are shown as `text (address)`, so a link cannot hide
+where it leads. Viewers get only their own reminders and no login requests or MCP approvals.
+
+The socket `/run/pipe/vps-agent.sock` is in a directory only root can enter. The bot runs as root (in Docker the
+compose file sets `AGENT_SOCKET` and mounts `/run/pipe`); a bot started by hand as another user needs its own
+`AGENT_SOCKET` that both processes can reach, never in the shared `/tmp`.
 
 ## Commands
 
