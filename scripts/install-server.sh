@@ -12,6 +12,9 @@
 #
 # Na swiezym serwerze bez repozytorium skrypt sam je sklonuje (--repo, --dir).
 # Docker: pobiera podpisany obraz wydania z ghcr.io (tag = plik VERSION); --build buduje lokalnie ze zrodel.
+# Podpis oficjalnego obrazu (cosign) jest sprawdzany przed uruchomieniem; bez cosign pobierana jest przypieta
+# wersja z suma SHA-256. PIPE_SKIP_IMAGE_VERIFY=1 wylacza weryfikacje; PIPE_RELEASE_DIGEST i
+# PIPE_TELEGRAM_RELEASE_DIGEST (sha256:...) zastepuja cosign digestem sprawdzonym samodzielnie.
 # --profile observe: Pipe tylko czyta (bez zapisu do Dockera, /root tylko do odczytu, PIPE_OBSERVE=1);
 # --profile full wraca do pelnego trybu. Bez --profile ponowna instalacja zostawia tryb z backend/.env.
 # Kubernetes: patrz deploy/kubernetes/README.md (kubectl apply -k).
@@ -26,7 +29,7 @@ BUILD=0
 PROFILE=""
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   echo
   echo "Opcje: --mode docker|native  --profile full|observe  --dir KATALOG  --repo URL  --branch GALAZ  --lang pl|en  --build  --non-interactive"
 }
@@ -199,18 +202,24 @@ ensure_localtime() {
   [ -e /etc/localtime ] || ln -s /usr/share/zoneinfo/UTC /etc/localtime
 }
 
-# Obraz wydania (ghcr.io/kvmyk/pipe:<VERSION>, podpisany w CI) albo, gdy go nie ma lub podano --build,
-# budowa lokalna ze zrodel. PIPE_VERSION czyta backend/docker-compose.yml.
+# Obraz wydania (ghcr.io/kvmyk/pipe:<VERSION>) po sprawdzeniu podpisu (backend/release_images.py) albo, gdy nie
+# da sie go pobrac lub podano --build, budowa lokalna ze zrodel. Zly podpis przerywa instalacje.
+# PIPE_VERSION czyta backend/docker-compose.yml.
 start_containers() {  # start_containers [USLUGA...]
   local files=(-f docker-compose.yml)
   [ "$OBSERVE" -eq 1 ] && files+=(-f docker-compose.observe.yml)
   # --remove-orphans: po przejsciu observe -> full znika kontener proxy Dockera
-  if [ "$BUILD" -eq 0 ] && compose "${files[@]}" pull --quiet "$@"; then
-    compose "${files[@]}" up -d --remove-orphans "$@"
-  else
-    [ "$BUILD" -eq 1 ] || log "$(t "Nie udalo sie pobrac obrazu $PIPE_VERSION z ghcr.io — buduje lokalnie" "Could not pull image $PIPE_VERSION from ghcr.io — building locally")"
-    compose "${files[@]}" up -d --build --remove-orphans "$@"
+  if [ "$BUILD" -eq 1 ]; then
+    printf '%s\n' '{"services":{"vps-agent":{"labels":{"io.pipe.build-source":"1"}}}}' |
+      compose "${files[@]}" -f - up -d --build --remove-orphans "$@"
+    return
   fi
+  local cli=(docker compose)
+  if ! docker compose version >/dev/null 2>&1; then
+    command -v docker-compose >/dev/null 2>&1 || die "$(t 'brak docker compose' 'docker compose not found')"
+    cli=(docker-compose)
+  fi
+  python3 -I release_images.py install "${cli[@]}" "${files[@]}" -- "$@"
 }
 
 if [ "$MODE" = "docker" ]; then
