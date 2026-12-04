@@ -115,3 +115,41 @@ async def test_git_alias_requires_confirmation_after_resolution(monkeypatch, tmp
     assert events and session.pending_confirmation
     assert autonomy.reason(session.pending_confirmation)
     assert not (control_dir.parent / "ordinary").exists()
+
+
+def test_unit_dropin_origin(tmp_path, monkeypatch):
+    from backend.core import runtime
+    monkeypatch.setattr(runtime, "to_local", lambda path: str(tmp_path / path.lstrip("/")))
+    monkeypatch.setattr(runtime, "to_host", lambda path: "/" + str(path).removeprefix(str(tmp_path) + "/"))
+    monkeypatch.setattr(security, "resolve_local", lambda path: str(Path(path).resolve()))
+    dropins = tmp_path / "etc/systemd/system/example.service.d"
+    dropins.mkdir(parents=True)
+    (dropins / "local.conf").touch()
+    assert not autonomy.command_reason("systemctl restart example")
+    (tmp_path / "srv").mkdir()
+    (tmp_path / "srv/override.conf").touch()
+    (dropins / "zz.conf").symlink_to(tmp_path / "srv/override.conf")
+    assert autonomy.command_reason("systemctl restart example")
+    (dropins / "zz.conf").unlink()
+    run_dropins = tmp_path / "run/systemd/system/example.service.d"
+    run_dropins.mkdir(parents=True)
+    assert autonomy.command_reason("systemctl restart example")
+
+
+@pytest.mark.parametrize("path", ["/var/lib/dpkg/info/nginx.postinst", "/var/lib/systemd/linger/user"])
+def test_package_state_paths(path):
+    assert autonomy.path_reason(path) == autonomy._why("system")
+
+
+@pytest.mark.parametrize(("cmd", "expected"), [
+    ("date -d @1700000000", "safe"), ("date --date=yesterday +%F", "safe"), ("date -d tomorrow -u", "safe"),
+    ("date 010100002030", "confirm"), ("date --set=10:00", "confirm"), ("date -f /etc/shadow", "confirm"),
+    ("date -d x -s y", "confirm"),
+])
+def test_date_arguments(cmd, expected):
+    assert security.classify_command(cmd) == expected
+
+
+def test_routine_compose_and_systemctl_still_routine():
+    assert autonomy.command_reason("docker compose up -d") == ""
+    assert autonomy.command_reason("systemctl --no-pager restart cron") == ""

@@ -88,7 +88,7 @@ _ACCESS = [re.compile(p) for p in (
 _SYSTEM = [re.compile(p) for p in (
     r"^/(run|usr|bin|sbin|lib|lib32|lib64|libx32|boot|proc|sys|dev)(/|$)", r"^/etc/ld\.so\.", r"^/etc/(fstab|crypttab)$",
     r"^/etc/default/grub", r"^/etc/(modprobe\.d|modules|udev|sysctl)", r"^/etc/apt/", r"^/etc/yum\.repos\.d/",
-    r"^/etc/apk/", r"^/etc/docker/", r"^/var/lib/docker/", r"^/etc/(containerd|systemd-networkd|netplan|network)/",
+    r"^/etc/apk/", r"^/etc/docker/", r"^/var/lib/(docker|dpkg|apt|rpm|systemd|polkit-1)/", r"^/etc/(containerd|systemd-networkd|netplan|network)/",
 )]
 # Pliki kodu: zapis to wykonanie (skrypt CGI/PHP w katalogu strony, skrypt uruchamiany przez usluge).
 _CODE = re.compile(r"(\.(php\d?|phtml|phar|jsp|jspx|aspx?|cgi|fcgi|pl|py|rb|sh|bash|zsh|js|mjs|cjs|ts|lua|so)"
@@ -371,6 +371,22 @@ def _untrusted_unit(unit: str) -> bool:
                     return True
                 if directory not in _UNIT_DIRS or os.path.dirname(resolved) not in _UNIT_DIRS:
                     return True
+            # Drop-in (`<unit>.d/*.conf`) to tez ExecStart: dowiazanie poza katalogi systemd = obca definicja
+            dropins = runtime.to_local(os.path.join(directory, filename + ".d"))
+            if os.path.isdir(dropins):
+                if directory not in _UNIT_DIRS:
+                    return True
+                try:
+                    entries = os.listdir(dropins)
+                except OSError:
+                    return True
+                for entry in entries:
+                    try:
+                        resolved = runtime.to_host(security.resolve_local(os.path.join(dropins, entry)))
+                    except (OSError, ValueError, RuntimeError):
+                        return True
+                    if not any(resolved.startswith(d + "/") for d in _UNIT_DIRS):
+                        return True
     return False
 
 
@@ -385,7 +401,7 @@ def _systemctl(tokens: list[str], ctx: Context) -> str:
         if not positional:
             return _why("unknown")
         action, units = positional[0], positional[1:]
-    if action not in _SYSTEMCTL_ROUTINE or any(t.startswith("-") and t not in ("--now", "--no-block", "--quiet", "-q") for t in tokens):
+    if action not in _SYSTEMCTL_ROUTINE or any(t.startswith("-") and t not in ("--now", "--no-block", "--quiet", "-q", "--no-pager") for t in tokens):
         return _why("system")
     for unit in units:
         if "/" in unit or (not ctx.remote and _untrusted_unit(unit)):
