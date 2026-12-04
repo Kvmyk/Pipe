@@ -223,9 +223,11 @@ class TestHandlers:
 
     def test_server_md_update_section_then_read(self, data_dir):
         chunks, session = run(handle_server_md, {"operation": "update_section", "section": "Uslugi", "content": "nginx"})
-        # update_section zapisuje od razu, ale zglasza to widocznym komunikatem [PAMIEC]
-        assert any(c.startswith("[PAMIEC]") for c in chunks)
-        assert "Zaktualizowano" in session.messages[-1]["content"]
+        # update_section czeka na TAK z roznica (SERVER.md jest w prompcie kazdej rozmowy) — jak pelny zapis
+        assert session.pending_confirmation is not None
+        assert any("[POTWIERDZ]" in c and "wymaga potwierdzenia" in c and "nginx" in c for c in chunks)
+        assert memory.read_server_md() == ""
+        assert "Zaktualizowano" in asyncio.run(session.pending_confirmation.action())
         _, session = run(handle_server_md, {"operation": "read"})
         assert "## Uslugi\nnginx" in session.messages[-1]["content"]
 

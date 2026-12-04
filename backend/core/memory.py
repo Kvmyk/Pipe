@@ -264,6 +264,11 @@ def check_server_md(content: str) -> str:
                f"SERVER.md would be too long ({len(content)} > {MAX_SERVER_MD_CHARS} characters). "
                "Shorten it: keep lasting facts, drop details that are easy to check with a command.")
         )
+    if "<<<SERVER.md" in content or "SERVER.md>>>" in content:
+        # znaczniki ramki z prompt_context() — tresc nie moze "zamknac" danych i dopisac polecen za nimi
+        raise MemoryWriteError(tr("Tresc zawiera znacznik ramki SERVER.md (<<<SERVER.md / SERVER.md>>>) — usun go.",
+                                  "The content contains the SERVER.md frame marker (<<<SERVER.md / SERVER.md>>>) — "
+                                  "remove it."))
     _reject_secrets(content)
     return content
 
