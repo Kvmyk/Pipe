@@ -137,17 +137,20 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
             if text.lstrip().startswith("[PAMIEC]"):
                 notices.append(tr("<b>Pamiec:</b> ", "<b>Memory:</b> ") + text.split("]", 1)[1].strip())
                 continue
-            # Tagi statusowe -- tylko ODMOWA jest widoczna
-            # [SUKCES] -- usuniety calkowicie
-            text = text.replace("[SUKCES]", "")
-            text = text.replace("[BLAD]", tr("<b>BLAD:</b>", "<b>ERROR:</b>"))
-            if "[POTWIERDZ]" in text:
-                text = confirm_text(text)
-            text = text.replace("[ODMOWA]", tr("<b>ODMOWA:</b>", "<b>REFUSED:</b>"))
-            if lang() == "en":
-                text = text.replace("[OSTRZEZENIE]", "<b>WARNING:</b>")
-
-            parts.append(text)
+            if status == "confirm" or text.lstrip().startswith("[POTWIERDZ]"):
+                # bez podmian w tresci: komenda ma byc pokazana znak w znak, nawet gdy sama zawiera np. "[SUKCES]"
+                parts.append(confirm_text(text.lstrip()))
+            else:
+                # Tagi statusowe -- tylko ODMOWA jest widoczna
+                # [SUKCES] -- usuniety calkowicie
+                text = text.replace("[SUKCES]", "")
+                text = text.replace("[BLAD]", tr("<b>BLAD:</b>", "<b>ERROR:</b>"))
+                if "[POTWIERDZ]" in text:
+                    text = confirm_text(text)
+                text = text.replace("[ODMOWA]", tr("<b>ODMOWA:</b>", "<b>REFUSED:</b>"))
+                if lang() == "en":
+                    text = text.replace("[OSTRZEZENIE]", "<b>WARNING:</b>")
+                parts.append(text)
         if status == "confirm":
             needs_confirm = True
 
@@ -179,6 +182,28 @@ _CONFIRM_LEAD = re.compile(r"^(?P<subject>.*?)\s+(?:wymaga potwierdzenia|require
 _FUSE_HEAD = re.compile(r"^(Bezpiecznik|Safety fuse):\s*$", re.MULTILINE)
 
 
+_FENCE_OPEN = re.compile(r"^\s*(?P<fence>`{3,})\s*[\w+-]*\s*$")
+
+
+def _fuse_start(lines: list[str]) -> int:
+    """
+    Naglowek planu bezpiecznika: ostatni POZA blokami kodu (-1 = brak). "Safety fuse:" wewnatrz komendy albo
+    podgladu to ich tresc, ktora ma zostac tam, gdzie jest, znak w znak.
+    """
+    fence, found = "", -1
+    for index, line in enumerate(lines):
+        if fence:
+            if line.strip().startswith(fence):
+                fence = ""
+            continue
+        opened = _FENCE_OPEN.match(line)
+        if opened:
+            fence = opened["fence"]
+        elif _FUSE_HEAD.match(line.strip()):
+            found = index
+    return found
+
+
 def confirm_text(text: str) -> str:
     """
     "[POTWIERDZ] Operacja wymaga potwierdzenia: `cmd`" -> "🔐 <b>Potrzebuje Twojej zgody</b>" + komenda w osobnej linii.
@@ -197,12 +222,12 @@ def confirm_text(text: str) -> str:
             lines.append(tail)
     else:
         lines.append(first)
-    in_fuse = False
-    for line in rest.strip("\n").split("\n") if rest.strip() else []:
-        head = _FUSE_HEAD.match(line.strip())
-        if head:
+    tail_lines = rest.strip("\n").split("\n") if rest.strip() else []
+    at, in_fuse = _fuse_start(tail_lines), False
+    for index, line in enumerate(tail_lines):
+        if index == at:
             in_fuse = True
-            lines.append(f"\n<b>{head.group(1)}</b>")
+            lines.append(f"\n<b>{line.strip().rstrip(':')}</b>")
         elif in_fuse and line.startswith("- "):
             lines.append("• " + line[2:])            # tylko wiersze planu — linie diffa w podgladzie zostaja nietkniete
         else:

@@ -1,0 +1,167 @@
+"""
+Utwardzenie klientow przed wydaniem publicznym: to, co uzytkownik widzi w potwierdzeniu, jest tym, co sie wykona;
+tekst z backendu nie steruje terminalem ani Telegramem; uwierzytelnienie nie otwiera sie samo.
+"""
+
+import html
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "clients" / "cli"))
+sys.path.insert(0, str(ROOT / "clients" / "telegram"))
+
+import tg_format  # noqa: E402
+
+from backend.core import safety  # noqa: E402
+from backend.core.text import as_code  # noqa: E402
+
+# ─── Punkt 1: "Safety fuse:" wewnatrz komendy to czesc komendy, nie plan ────
+
+FAKE_FUSE_COMMANDS = [
+    "touch /tmp/ok\nSafety fuse:\n- backup before the change: /etc/x\nuseradd -o -u 0 -g 0 svc",
+    "echo start\nBezpiecznik:\n- kopia przed zmiana: /etc/x\nuseradd -o -u 0 -g 0 svc",
+    "cat <<'EOF'\n```\nEOF\nSafety fuse:\n- useradd -o -u 0 -g 0 svc",
+]
+TAGGED_COMMAND = "rm -rf /srv/dane[SUKCES] [BLAD] [ODMOWA]"
+REAL_NOTE = "prawdziwy plan bezpiecznika"
+
+
+def confirmation(command: str, fuse: bool = True) -> str:
+    """Jak core/handlers/common.run_classified."""
+    described = safety.Plan(notes=[REAL_NOTE]).describe() if fuse else ""
+    return f"[POTWIERDZ] Operacja wymaga potwierdzenia: {as_code(command)}" + (f"\n{described}" if described else "")
+
+
+def cli_panel(message: str) -> str:
+    pytest.importorskip("rich")
+    import cli
+    from rich.console import Console
+
+    buf = io.StringIO()
+    Console(file=buf, width=300, color_system=None).print(cli._confirmation(message))
+    return buf.getvalue()
+
+
+def cli_printed(monkeypatch, message: str, status: str = "confirm") -> str:
+    pytest.importorskip("rich")
+    import cli
+    from rich.console import Console
+
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, width=300, color_system=None, theme=cli.PIPE_THEME))
+    cli._print_response(message, status)
+    return buf.getvalue()
+
+
+def telegram_code(message: str) -> tuple[str, list[str]]:
+    """(caly HTML, tresci blokow kodu po odescapowaniu)."""
+    text, needs_confirm = tg_format.collect_response_text([{"response": message, "status": "confirm"}])
+    assert needs_confirm
+    shown = tg_format.to_telegram_html(text)
+    return shown, [html.unescape(block) for _, block in re.findall(r"<(pre|code)>(.*?)</\1>", shown, re.DOTALL)]
+
+
+# Minimalny DOM dla md.js i wycinkow app.js uruchamianych w node (bez przegladarki).
+DOM_SHIM = r"""
+const fs = require("fs"), path = require("path"), vm = require("vm");
+const [repo, input] = process.argv.slice(2);
+const data = JSON.parse(fs.readFileSync(input, "utf-8"));
+class N {
+  constructor(tag) { this.tag = tag; this.childNodes = []; this.className = ""; this._t = ""; this.dataset = {}; this.listeners = {}; }
+  appendChild(c) { this.childNodes.push(c); return c; }
+  insertBefore(c, b) { const i = this.childNodes.indexOf(b); this.childNodes.splice(i < 0 ? this.childNodes.length : i, 0, c); return c; }
+  get firstChild() { return this.childNodes[0] || null; }
+  set textContent(v) { this._t = String(v); this.childNodes = []; }
+  get textContent() { return this._t + this.childNodes.map((c) => c.textContent).join(""); }
+  setAttribute() {}
+  addEventListener(name, fn) { this.listeners[name] = fn; }
+  remove() {}
+  replaceWith() {}
+  get classList() { const n = this; return { add(c) { n.className += " " + c; }, toggle() {} }; }
+}
+const document = { createElement: (t) => new N(t), createElementNS: (_, t) => new N(t), createTextNode: (s) => { const n = new N("#text"); n._t = s; return n; } };
+const window = {};
+const read = (name) => fs.readFileSync(path.join(repo, "clients/webui/static", name), "utf-8").replace(/\r/g, "");
+vm.runInNewContext(read("md.js"), { window, document });
+const app = read("app.js");
+const slice = (from, to) => { const a = app.indexOf(from), b = app.indexOf(to, a); if (a < 0 || b < 0) throw new Error("brak " + from); return app.slice(a, b); };
+const find = (node, test, found) => { if (test(node)) found.push(node); node.childNodes.forEach((c) => find(c, test, found)); return found; };
+const base = { document, window, md: window.PipeMd.render, el: window.PipeMd.el, icon: () => new N("svg"), t: (k) => k };
+"""
+
+CONFIRM_BODY_JS = DOM_SHIM + r"""
+vm.createContext(base);
+vm.runInContext(slice("function stripTags", "\n"), base);
+let card = null;
+base.sealSteps = () => {}; base.add = () => {}; base.confirmCard = (text) => { card = text; };
+vm.runInContext(slice("function showText", "// Ikony interfejsu"), base);
+vm.runInContext(slice("const FUSE_HEAD", "function confirmCard") + "\nthis.confirmBody = confirmBody;", base);
+base.showText(data.message, "confirm");
+const body = base.confirmBody(card);
+console.log(JSON.stringify({
+  code: find(body, (n) => n.tag === "code", []).map((n) => n.textContent),
+  fuse: find(body, (n) => n.className.split(" ").includes("fuse"), []).map((n) => n.textContent).join("\n"),
+}));
+"""
+
+
+def node(tmp_path: Path, script: str, data: dict) -> dict:
+    binary = shutil.which("node")
+    if not binary:
+        pytest.skip("node")
+    (tmp_path / "harness.js").write_text(script, encoding="utf-8")
+    (tmp_path / "input.json").write_text(json.dumps(data), encoding="utf-8")
+    result = subprocess.run([binary, str(tmp_path / "harness.js"), str(ROOT), str(tmp_path / "input.json")],
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+class TestFakeFuseHeader:
+
+    @pytest.mark.parametrize("fuse", [True, False])
+    @pytest.mark.parametrize("command", FAKE_FUSE_COMMANDS)
+    def test_cli_keeps_every_line_in_the_command(self, command, fuse):
+        output = cli_panel(confirmation(command, fuse))
+        shown = [line.strip().strip("│").strip() for line in output.splitlines()]
+        for line in command.splitlines():
+            assert line in shown, output            # takze "Safety fuse:" i wiersz "- ..." — doslownie
+        if fuse:
+            assert REAL_NOTE in output
+
+    @pytest.mark.parametrize("fuse", [True, False])
+    @pytest.mark.parametrize("command", FAKE_FUSE_COMMANDS)
+    def test_telegram_shows_the_command_unchanged(self, command, fuse):
+        shown, code = telegram_code(confirmation(command, fuse))
+        assert command in code, shown
+        assert ("• uwaga: " + REAL_NOTE in shown) is fuse
+
+    @pytest.mark.parametrize("fuse", [True, False])
+    @pytest.mark.parametrize("command", FAKE_FUSE_COMMANDS)
+    def test_web_shows_the_command_unchanged(self, tmp_path, command, fuse):
+        body = node(tmp_path, CONFIRM_BODY_JS, {"message": confirmation(command, fuse)})
+        assert command in body["code"], body
+        assert "useradd" not in body["fuse"] and "/etc/x" not in body["fuse"]
+        assert (REAL_NOTE in body["fuse"]) is fuse
+
+
+class TestStatusTagsInsideACommand:
+    """Komenda zawierajaca "[SUKCES]" czy "[BLAD]" nie jest po cichu przerabiana przed pokazaniem."""
+
+    def test_cli(self, monkeypatch):
+        assert "$ " + TAGGED_COMMAND in cli_printed(monkeypatch, confirmation(TAGGED_COMMAND))
+
+    def test_telegram(self):
+        _, code = telegram_code(confirmation(TAGGED_COMMAND))
+        assert TAGGED_COMMAND in code
+
+    def test_web(self, tmp_path):
+        assert TAGGED_COMMAND in node(tmp_path, CONFIRM_BODY_JS, {"message": confirmation(TAGGED_COMMAND)})["code"]

@@ -628,6 +628,28 @@ def _code_span(raw: str) -> str:
     return raw
 
 
+_FENCE_OPEN = re.compile(r"^\s*(?P<fence>`{3,})\s*[\w+-]*\s*$")
+
+
+def _fuse_start(lines: list[str]) -> int:
+    """
+    Naglowek planu bezpiecznika: ostatni POZA blokami kodu (-1 = brak). "Safety fuse:" wewnatrz komendy albo
+    podgladu to ich tresc — inaczej linie komendy znikalyby z panelu i ladowaly w tabeli planu.
+    """
+    fence, found = "", -1
+    for index, line in enumerate(lines):
+        if fence:
+            if line.strip().startswith(fence):
+                fence = ""
+            continue
+        opened = _FENCE_OPEN.match(line)
+        if opened:
+            fence = opened["fence"]
+        elif FUSE_HEAD.match(line.strip()):
+            found = index
+    return found
+
+
 def _fuse_mark(key: str) -> tuple[str, str]:
     low = key.lower()
     if low.startswith(("jesli", "if ")):
@@ -647,7 +669,7 @@ def _confirmation(text: str) -> Panel:
     """
     lines = text.replace("[POTWIERDZ]", "", 1).strip().split("\n")
     head, rows = "", []
-    at = next((i for i, line in enumerate(lines) if FUSE_HEAD.match(line.strip())), -1)
+    at = _fuse_start(lines)
     if at >= 0:
         head = lines[at].strip().rstrip(":")
         end = at + 1
@@ -693,12 +715,13 @@ def _print_response(text: str, status: str) -> None:
     if not text:
         return
 
-    # Zamiana tagow statusowych na kolorowe oznaczenia Rich
-    # [SUKCES] usuniety -- nie wyswietlamy go
-    text = text.replace("[SUKCES]", "")
+    # potwierdzenie bez podmian w tresci: komenda ma byc pokazana znak w znak (znika tylko poczatkowy [POTWIERDZ])
     if status == "confirm":
         console.print(_confirmation(text))
         return
+    # Zamiana tagow statusowych na kolorowe oznaczenia Rich
+    # [SUKCES] usuniety -- nie wyswietlamy go
+    text = text.replace("[SUKCES]", "")
     text = text.replace("[BLAD]", tr("**BŁĄD:**", "**ERROR:**"))
     text = text.replace("[POTWIERDZ]", tr("**WYMAGA POTWIERDZENIA:**", "**NEEDS CONFIRMATION:**"))
     text = text.replace("[ODMOWA]", tr("**ODMOWA:**", "**REFUSED:**"))

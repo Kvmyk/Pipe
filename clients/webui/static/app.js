@@ -200,7 +200,8 @@
     if (!raw) return;
     sealSteps();                            // dalsze kroki po tej odpowiedzi trafia do nowego bloku, pod nia
     if (raw.startsWith("[PAMIEC]")) { add("note", t("memory") + ": " + stripTags(raw)); return; }
-    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(stripTags(raw)); return; }
+    // w potwierdzeniu znika tylko poczatkowy tag — komenda ma byc pokazana znak w znak, nawet gdy sama zawiera "[SUKCES]"
+    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(raw.replace("[POTWIERDZ]", "").trim()); return; }
     if (raw.startsWith("[OSTRZEZENIE]")) { add("note", t("warning") + ": " + stripTags(raw)); return; }
     const refused = raw.includes("[ODMOWA]"), failed = status === "error" || raw.includes("[BLAD]");
     const body = md(stripTags(raw));
@@ -258,10 +259,23 @@
   const FUSE_HEAD = /^(Bezpiecznik|Safety fuse):\s*$/;
   const CONFIRM_LEAD = /^(.*?)\s+(?:wymaga potwierdzenia|requires confirmation)\s*[:.]?\s*(.*)$/i;
   const GENERIC_SUBJECT = /^(operacja|operation|komenda|command)$/i;
+  const FENCE_OPEN = /^\s*(`{3,})\s*[\w+-]*\s*$/;
+  // Naglowek planu bezpiecznika: ostatni POZA blokami kodu. "Safety fuse:" wewnatrz komendy albo podgladu to ich
+  // tresc — inaczej linie komendy znikalyby z karty i ladowaly w panelu planu.
+  function fuseStart(lines) {
+    let fence = "", found = -1;
+    lines.forEach((line, index) => {
+      if (fence) { if (line.trim().startsWith(fence)) fence = ""; return; }
+      const open = line.match(FENCE_OPEN);
+      if (open) fence = open[1];
+      else if (FUSE_HEAD.test(line.trim())) found = index;
+    });
+    return found;
+  }
   function confirmBody(text) {
     const lines = text.split("\n"), rows = [];
     let head = "";
-    const at = lines.findIndex((line) => FUSE_HEAD.test(line.trim()));
+    const at = fuseStart(lines);
     if (at >= 0) {
       head = lines[at].trim().replace(/:$/, "");
       let end = at + 1;
