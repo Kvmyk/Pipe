@@ -170,10 +170,13 @@ def sslip_host(ip: str) -> str:
 
 def caddyfile(host: str, port: int, *, internal: bool = False) -> str:
     """Konfiguracja Caddy: tylko ta jedna strona, bez API administracyjnego i bez przekierowan z portu 80."""
+    from clients.webui.server import MAX_BODY
+
     tls = "\n\ttls internal" if internal else ""
     return (
         "{\n\tadmin off\n\tauto_https disable_redirects\n}\n"
         f"{host}:{port} {{{tls}\n"
+        f"\trequest_body {{\n\t\tmax_size {MAX_BODY}\n\t}}\n"      # wieksze cialo odrzuca juz Caddy
         f"\treverse_proxy unix//run/pipe-web/{SOCKET_NAME} {{\n"
         "\t\tflush_interval -1\n"
         "\t\theader_up X-Pipe-Client-Ip {remote_host}\n"
@@ -186,10 +189,13 @@ def caddyfile(host: str, port: int, *, internal: bool = False) -> str:
 def mikrus_caddyfile(host: str, listen: int) -> str:
     """mikr.us: zwykle HTTP tylko na IPv6 — HTTPS konczy proxy mikr.us. Host ustawiany na publiczny adres (most go
     sprawdza), adres klienta z naglowka proxy (tylko do pokazania i limitu prob)."""
+    from clients.webui.server import MAX_BODY
+
     return (
         "{\n\tadmin off\n\tauto_https off\n\tservers {\n\t\ttrusted_proxies static 0.0.0.0/0 ::/0\n"
         "\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n\t}\n}\n"
         f"http://:{listen} {{\n\tbind tcp6/[::]\n"
+        f"\trequest_body {{\n\t\tmax_size {MAX_BODY}\n\t}}\n"
         f"\treverse_proxy unix//run/pipe-web/{SOCKET_NAME} {{\n"
         "\t\tflush_interval -1\n"
         f"\t\theader_up Host {host}\n"
@@ -543,7 +549,7 @@ async def start_bridge(state: State, backend_socket: str, publish: Callable[[dic
     """Uruchamia most pipe web na gniezdzie dla Caddy albo cloudflared (ponownie — z nowym adresem)."""
     global _bridge, _server, _state
     from backend.core.i18n import lang
-    from clients.webui.server import READ_LIMIT, WebBridge
+    from clients.webui.server import HTTP_READ_LIMIT, WebBridge
 
     await stop_bridge()
     os.makedirs(SOCKET_DIR, mode=0o700, exist_ok=True)
@@ -554,11 +560,11 @@ async def start_bridge(state: State, backend_socket: str, publish: Callable[[dic
     _state = state
     _bridge = WebBridge("unix:" + backend_socket, 0, "", lang=lang(), server_label=state.host,
                         public=_Access(state, publish))
-    _server = await asyncio.start_unix_server(_bridge.handle, path=path, limit=READ_LIMIT)
+    _server = await asyncio.start_unix_server(_bridge.handle, path=path, limit=HTTP_READ_LIMIT)
     os.chmod(path, 0o600)
     if state.mode == "tunnel":
         global _local
-        _local = await asyncio.start_server(_bridge.handle, "127.0.0.1", TUNNEL_PORT, limit=READ_LIMIT)
+        _local = await asyncio.start_server(_bridge.handle, "127.0.0.1", TUNNEL_PORT, limit=HTTP_READ_LIMIT)
 
 
 async def stop_bridge() -> None:

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import hmac
 import ipaddress
 import time
@@ -51,6 +52,7 @@ import secrets
 import socket
 import uuid
 import webbrowser
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -59,14 +61,20 @@ mimetypes.add_type("font/woff2", ".woff2")       # kroj IBM Plex (static/fonts) 
 mimetypes.add_type("application/manifest+json", ".webmanifest")   # ikona na ekranie glownym telefonu (Android)
 READ_LIMIT = 32 * 1024 * 1024          # ramki z diagramami (base64) sa duze
 MAX_BODY = 32 * 1024 * 1024           # zalaczniki: do 20 MB razem (core/attachments.py), base64 +33%
+HTTP_READ_LIMIT = 16 * 1024             # linia zadania + naglowki razem (cialo czytane osobno, po sprawdzeniu dostepu)
+MAX_GUEST_BODY = 4 * 1024             # cialo zadania parowania od urzadzenia bez dostepu
+MAX_CONNECTIONS = 128                   # polaczenia HTTP naraz (karty: SSE + zadania); tyle tez subskrypcji /api/poll
+MAX_BODY_READERS = 8                   # tyle duzych cial (zalaczniki) czytanych naraz
 DEFAULT_PORT = 7400
 COOKIE = "pipe_key"
 DEVICE_COOKIE = "pipe_device"          # tryb publiczny: token urzadzenia (core/webaccess.py)
 DEVICE_MAX_AGE = 30 * 86400
 POLL_WAIT = 25                          # dlugie odpytywanie: odpowiedz najpozniej po tylu sekundach (Cloudflare tnie po 100)
 POLL_IDLE = 90                          # subskrypcja urzadzenia bez zapytan dluzej niz tyle — zamykana
+SUBSCRIPTION_CHECK = 2                  # co tyle sekund SSE i /api/poll sprawdzaja, czy urzadzenie ma jeszcze dostep
+SSE_KEEPALIVE = 25                      # komentarz SSE, gdy dlugo nic nie przyszlo
 # Pola zadania, ktore przegladarka moze ustawic — reszte (token, interface) dodaje ten proces.
-ALLOWED_FIELDS = {"message", "confirm", "command", "name", "args", "id", "execute", "decision", "cancel", "claim",
+ALLOWED_FIELDS = {"message", "confirm", "confirm_id", "command", "name", "args", "id", "execute", "decision", "cancel", "claim",
                   "key", "model", "attachments", "audio", "filename", "scope", "patch_token", "action", "level", "quiet",
                   "per_day", "since"}
 SECURITY_HEADERS = (
@@ -116,7 +124,9 @@ class WebBridge:
         self.setup = setup
         self.public = public
         self._pollers: dict[str, dict] = {}         # token urzadzenia -> subskrypcja w tle dla /api/poll
-        self._poll_since: dict[str, float] = {}     # token urzadzenia -> `ts` ostatniego zdarzenia (do `since`)
+        self._poll_since: OrderedDict[str, float] = OrderedDict()
+        self._connections = 0
+        self._body_readers = 0
         self._setup_lock = asyncio.Lock()
         self.backend_host = backend_host
         self.backend_port = backend_port
@@ -149,9 +159,13 @@ class WebBridge:
     # --- HTTP ---------------------------------------------------------------
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._connections >= MAX_CONNECTIONS:
+            writer.close()
+            return
+        self._connections += 1
         try:
-            method, target, headers, body = await asyncio.wait_for(self._read_request(reader), 30)
-            await self._route(writer, method, target, headers, body)
+            method, target, headers, body, who = await asyncio.wait_for(self._read_request(reader), 30)
+            await self._route(writer, method, target, headers, body, who)
         except HttpError as exc:
             await self._send(writer, exc.status, json.dumps({"error": str(exc)}).encode(), "application/json")
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, ValueError):
@@ -162,6 +176,7 @@ class WebBridge:
             except Exception:
                 pass
         finally:
+            self._connections -= 1
             # Bez await: obsluga przerwana anulowaniem (zamkniecie mostu, koniec petli) nie moze tu czekac — wisiala
             # wtedy do sprzatania przez GC i zamykala deskryptor, ktory dostalo juz inne polaczenie. close() wystarcza,
             # transport sam domyka gniazdo po wyslaniu bufora.
@@ -170,26 +185,66 @@ class WebBridge:
             except Exception:
                 pass
 
-    async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
-        line = (await reader.readline()).decode("latin-1").strip()
+    def tr(self, pl: str, en: str) -> str:
+        return pl if self.lang == "pl" else en
+
+    async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes, dict | None]:
+        total = 0
+
+        async def read_header() -> str:
+            nonlocal total
+            try:
+                raw = await reader.readline()
+            except ValueError:
+                raise HttpError(431, self.tr("Za duze naglowki.", "Headers too large.")) from None
+            total += len(raw)
+            if total > HTTP_READ_LIMIT:
+                raise HttpError(431, self.tr("Za duze naglowki.", "Headers too large."))
+            return raw.decode("latin-1")
+
+        line = (await read_header()).strip()
         parts = line.split()
         if len(parts) != 3:
             raise HttpError(400, "bad request line")
         method, target, _version = parts
+        method = method.upper()
         headers: dict[str, str] = {}
         for _ in range(100):
-            raw = (await reader.readline()).decode("latin-1")
+            raw = await read_header()
             if raw in ("\r\n", "\n", ""):
                 break
             name, _, value = raw.partition(":")
-            headers[name.strip().lower()] = value.strip()
+            name = name.strip().lower()
+            if name in headers and name in ("content-length", "transfer-encoding", "host", "origin"):
+                raise HttpError(400, self.tr("Powtorzony naglowek zadania.", "Duplicate request header."))
+            headers[name] = value.strip()
         else:
             raise HttpError(431, "too many headers")
-        length = int(headers.get("content-length", "0") or 0)
-        if length > MAX_BODY:
+        self._check_origin(headers)
+        url = urlsplit(target)
+        who = self._who(headers, parse_qs(url.query))
+        pair = who is None and self.public is not None and url.path in ("/api/pair/start", "/api/pair/poll")
+        authorized_post = who is not None and url.path in ("/api/request", "/api/setup")
+        if method != "POST" or not (pair or authorized_post):
+            return method, target, headers, b"", who
+        raw_length = headers.get("content-length", "0")
+        if not raw_length.isascii() or not raw_length.isdecimal() or "transfer-encoding" in headers:
+            raise HttpError(400, self.tr("Nieprawidlowy format ciala zadania.", "Invalid request body framing."))
+        if len(raw_length.lstrip("0")) > 8:
             raise HttpError(413, "request too large")
-        body = await reader.readexactly(length) if length else b""
-        return method.upper(), target, headers, body
+        length = int(raw_length.lstrip("0") or "0")
+        if length > (MAX_GUEST_BODY if pair else MAX_BODY):
+            raise HttpError(413, "request too large")
+        if not length:
+            return method, target, headers, b"", who
+        if self._body_readers >= MAX_BODY_READERS:
+            raise HttpError(503, self.tr("Za duzo zadan z cialem.", "Too many requests with bodies."))
+        self._body_readers += 1
+        try:
+            body = await reader.readexactly(length)
+        finally:
+            self._body_readers -= 1
+        return method, target, headers, body, who
 
     def _check_origin(self, headers: dict[str, str]) -> None:
         """Tylko nasza wlasna strona: Host musi byc localhostem na naszym porcie (w trybie publicznym — adresem
@@ -241,12 +296,9 @@ class WebBridge:
                   **(extra_config or {})}
         return page.replace("__PIPE_CONFIG__", json.dumps(config).replace("<", "\\u003c")).encode("utf-8")
 
-    async def _route(self, writer, method: str, target: str, headers: dict[str, str], body: bytes) -> None:
-        self._check_origin(headers)
-        url = urlsplit(target)
-        query = parse_qs(url.query)
-        path = url.path
-        who = self._who(headers, query)
+    async def _route(self, writer, method: str, target: str, headers: dict[str, str], body: bytes,
+                     who: dict | None) -> None:
+        path = urlsplit(target).path
         if who is None:
             if self.public is None:
                 raise HttpError(401, "open the address printed by `pipe web` (it contains the access key)")
@@ -502,16 +554,21 @@ class WebBridge:
         try:
             backend.write((json.dumps(request) + "\n").encode("utf-8"))
             await backend.drain()
+            keepalive = time.monotonic() + SSE_KEEPALIVE
             while True:
                 try:
-                    line = await asyncio.wait_for(reader.readline(), 25)
+                    line = await asyncio.wait_for(reader.readline(), SUBSCRIPTION_CHECK)
                 except asyncio.TimeoutError:
-                    if self.public is not None and not self.public.device(who["token"]):
-                        writer.write(b'event: down\ndata: "revoked"\n\n')   # urzadzenie odwolane w trakcie
-                        await writer.drain()
-                        break
-                    writer.write(b": keep-alive\n\n")      # podtrzymanie polaczenia i wykrycie zamknietej karty
-                    await writer.drain()
+                    line = None
+                if not self._subscription_active(who):
+                    writer.write(b'event: down\ndata: "revoked"\n\n')
+                    await asyncio.wait_for(writer.drain(), SUBSCRIPTION_CHECK)
+                    break
+                if line is None:
+                    if time.monotonic() >= keepalive:
+                        writer.write(b": keep-alive\n\n")
+                        await asyncio.wait_for(writer.drain(), SUBSCRIPTION_CHECK)
+                        keepalive = time.monotonic() + SSE_KEEPALIVE
                     continue
                 if not line:
                     break
@@ -524,18 +581,24 @@ class WebBridge:
                     self._adopt_language(payload.get("lang"))
                 event_id = f"id: {payload['ts']}\n" if _since(payload.get("ts")) is not None else ""
                 writer.write(f"{event_id}data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), SUBSCRIPTION_CHECK)
+                keepalive = time.monotonic() + SSE_KEEPALIVE
         finally:
             backend.close()
 
     # --- zdarzenia odpytywaniem (tunel bez SSE) -------------------------------
 
-    async def _pump(self, who: dict, queue: asyncio.Queue) -> None:
+    def _subscription_active(self, who: dict) -> bool:
+        if self.public is None:
+            return True
+        return bool(self.public.device(who["token"]))      # odwolane albo wygasle urzadzenie — koniec subskrypcji
+
+    async def _pump(self, who: dict, key: str, poller: dict) -> None:
         """Subskrypcja backendu w tle: zdarzenia czekaja w kolejce na nastepne /api/poll."""
         request = {"command": "subscribe", "session_id": "web-events", "interface": who["interface"]}
         if who["token"]:
             request["token"] = who["token"]
-        key = who["token"] or who["interface"]
+        queue = poller["queue"]
         if key in self._poll_since:                   # nowa subskrypcja po zerwaniu: to, co ominelo urzadzenie
             request["since"] = self._poll_since[key]
         try:
@@ -546,8 +609,16 @@ class WebBridge:
         try:
             backend.write((json.dumps(request) + "\n").encode("utf-8"))
             await backend.drain()
-            while True:
-                line = await reader.readline()
+            while time.monotonic() - poller["seen"] <= POLL_IDLE:
+                try:
+                    line = await asyncio.wait_for(reader.readline(), SUBSCRIPTION_CHECK)
+                except asyncio.TimeoutError:
+                    line = None
+                if not self._subscription_active(who):
+                    self._poll_since.pop(key, None)
+                    return
+                if line is None:
+                    continue
                 if not line:
                     break
                 try:
@@ -559,6 +630,9 @@ class WebBridge:
                     self._adopt_language(payload.get("lang"))
                 if _since(payload.get("ts")) is not None:
                     self._poll_since[key] = payload["ts"]
+                    self._poll_since.move_to_end(key)
+                    if len(self._poll_since) > MAX_CONNECTIONS:
+                        self._poll_since.popitem(last=False)
                 if queue.full():
                     queue.get_nowait()                # nikt nie odbiera — najstarsze przepada
                 queue.put_nowait(payload)
@@ -578,22 +652,36 @@ class WebBridge:
             await self._send(writer, 200, b'{"events": [{"type": "down", "text": "setup"}]}', "application/json")
             return
         self._reap_pollers()
-        key = who["token"] or who["interface"]
+        key = hashlib.sha256(who["token"].encode()).hexdigest() if who["token"] else who["interface"]
         poller = self._pollers.get(key)
         if poller is None:
+            if len(self._pollers) >= MAX_CONNECTIONS:
+                raise HttpError(503, self.tr("Za duzo aktywnych subskrypcji.", "Too many active subscriptions."))
             queue: asyncio.Queue = asyncio.Queue(maxsize=500)
-            poller = {"queue": queue, "task": asyncio.ensure_future(self._pump(who, queue))}
+            poller = {"queue": queue, "seen": time.monotonic()}
+            poller["task"] = asyncio.create_task(self._pump(who, key, poller))
             self._pollers[key] = poller
         poller["seen"] = time.monotonic()
         queue = poller["queue"]
         events = []
+        getter = asyncio.create_task(queue.get())
         try:
-            events.append(await asyncio.wait_for(queue.get(), POLL_WAIT))
-            await asyncio.sleep(0.2)                  # kilka zdarzen naraz — jedna odpowiedz
-            while not queue.empty():
-                events.append(queue.get_nowait())
-        except asyncio.TimeoutError:
-            pass
+            done, _ = await asyncio.wait({getter, poller["task"]}, timeout=POLL_WAIT,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if getter in done:
+                events.append(getter.result())
+                await asyncio.sleep(0.2)              # kilka zdarzen naraz — jedna odpowiedz
+                while not queue.empty():
+                    events.append(queue.get_nowait())
+        finally:
+            getter.cancel()
+        if not self._subscription_active(who):
+            poller["task"].cancel()
+            if self._pollers.get(key) is poller:
+                del self._pollers[key]
+            self._poll_since.pop(key, None)
+            raise HttpError(401, self.tr("Dostep urzadzenia wygasl lub zostal odwolany.",
+                                         "Device access expired or was revoked."))
         poller["seen"] = time.monotonic()
         body = json.dumps({"events": events}, ensure_ascii=False).encode("utf-8")
         await self._send(writer, 200, body, "application/json; charset=utf-8", "Cache-Control: no-store\r\n")
@@ -601,7 +689,7 @@ class WebBridge:
     # --- start --------------------------------------------------------------
 
     async def serve(self, open_browser: bool = True, ready=None) -> None:
-        server = await asyncio.start_server(self.handle, "127.0.0.1", self.port, limit=READ_LIMIT)
+        server = await asyncio.start_server(self.handle, "127.0.0.1", self.port, limit=HTTP_READ_LIMIT)
         if ready is not None:
             ready(self)
         if open_browser:

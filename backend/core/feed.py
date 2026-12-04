@@ -423,12 +423,14 @@ def add(event: dict[str, Any], *, defaults: Prefs | None = None, now: float | No
 
 # ─── Odczyt i stan przeczytania ─────────────────────────────────────────────
 
-def recent(limit: int = 50, since: float | None = None) -> list[Item]:
+def recent(limit: int = 50, since: float | None = None, *, include_login: bool = True) -> list[Item]:
     """Najnowsze wiadomosci (od najnowszej). `since` — tylko pozniejsze niz ten czas."""
     with _lock:
         items = _items(_load())
     if since is not None:
         items = [i for i in items if i.ts > since]
+    if not include_login:
+        items = [i for i in items if i.type != "login"]
     return list(reversed(items))[:limit]
 
 
@@ -455,9 +457,9 @@ def mark_seen(user: str, when: float | None = None) -> None:
         _save(data)
 
 
-def unread(user: str, now: float | None = None) -> int:
+def unread(user: str, now: float | None = None, *, include_login: bool = True) -> int:
     since = seen_at(user, now)
-    return sum(1 for i in recent(MAX_ITEMS) if i.ts > since and not i.done)
+    return sum(1 for i in recent(MAX_ITEMS, include_login=include_login) if i.ts > since and not i.done)
 
 
 def mark_done(item_id: str, label: str) -> Item | None:
@@ -501,17 +503,18 @@ def held_notice(items: list[Item]) -> dict[str, Any] | None:
             "text": lines + tr("\n\nSzczegoly w skrzynce.", "\n\nDetails in the inbox.")}
 
 
-def listing(user: str, limit: int = 30, now: float | None = None) -> dict[str, Any]:
+def listing(user: str, limit: int = 30, now: float | None = None, *, include_login: bool = True) -> dict[str, Any]:
     """Dane dla komendy `feed`: wiadomosci z flaga `unread` i liczba nowych dla odbiorcy."""
     since = seen_at(user, now)
-    items = recent(limit)
-    return {"items": [i.to_data(since) for i in items], "unread": unread(user, now), "seen": since}
+    items = recent(limit, include_login=include_login)
+    return {"items": [i.to_data(since) for i in items], "unread": unread(user, now, include_login=include_login),
+            "seen": since}
 
 
-def text_list(user: str, limit: int = 10, now: float | None = None) -> str:
+def text_list(user: str, limit: int = 10, now: float | None = None, *, include_login: bool = True) -> str:
     """Skrzynka jako zwykly tekst (CLI, notatka dla modelu)."""
     since = seen_at(user, now)
-    items = recent(limit)
+    items = recent(limit, include_login=include_login)
     if not items:
         return tr("Skrzynka jest pusta — Pipe napisze, gdy cos bedzie wymagalo uwagi.",
                   "The inbox is empty — Pipe will write when something needs attention.")

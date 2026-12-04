@@ -36,10 +36,13 @@ mieć do 32 MiB (`READ_LIMIT` serwera).
 ```json
 {
   "confirm": true,
+  "confirm_id": "0123456789abcdef",
   "session_id": "uuid-per-uzytkownik",
   "token": "tajny-token"
 }
 ```
+
+Użyj `confirm_id` z podglądu, który zatwierdził użytkownik. Identyfikator jest jednorazowy i należy do jednej oczekującej operacji w danej sesji. Zgoda bez aktualnego identyfikatora zostaje odrzucona. Przy odmowie można pominąć identyfikator, jednak klient powinien go przesłać, żeby nie odrzucić nowszej operacji.
 
 ### Żądanie -- komenda klienta
 
@@ -276,7 +279,7 @@ oczekującej w cudzej sesji. Przy błędnym tokenie backend odpowiada:
 3. Serwer odpowiada jedna lub wieloma liniami JSON
 4. Ostatnia linia ma `"done": true`
 5. Jeśli `"status": "confirm"` -- klient pyta użytkownika o potwierdzenie
-6. Klient wysyła `{"confirm": true|false, "session_id": "..."}` 
+6. Klient wysyła `{"confirm": true|false, "session_id": "...", "confirm_id": "..."}` z identyfikatorem z ramki `confirm`
 7. Serwer kontynuuje przetwarzanie i wysyła kolejne odpowiedzi
 
 ## Implementacja w Pythonie

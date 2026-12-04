@@ -27,23 +27,35 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import hmac
+import hashlib
 import json
 import os
+import re
 import sys
 import time
+from contextlib import aclosing
 from pathlib import Path
 
 from backend.config import settings
 from backend.core import i18n
-from backend.core.i18n import CONFIRM_PHRASES, lang, prompt, tr
+from backend.core.i18n import lang, prompt, tr
 from backend.core import audit, diagram, incidents, journal, memory, metrics, routines, runtime, targets, usage
 from backend.core.agent import get_agent
 from backend.core.events import Activity, Attachment, Progress
+from backend.core.session import ConfirmationPrompt
 from backend.core.watch import get_watcher
 
 # Wiadomosc moze niesc zalaczniki (do 20 MB razem, base64 +33%) — domyslne 64 KiB to za malo.
 READ_LIMIT = 32 * 1024 * 1024
+# Limity przed uwierzytelnieniem: polaczenie bez poprawnego tokenu zajmuje bufor do READ_LIMIT, wiec takich
+# polaczen moze byc naraz niewiele i maja malo czasu na pierwsze zadanie. Polaczenia z tokenem (subskrypcje
+# Telegrama i pipe web, CLI) moga byc dlugie i bezczynne.
+MAX_CONNECTIONS = 256
+MAX_GUESTS = 16
+FIRST_REQUEST_TIMEOUT = 15
+SUBSCRIPTION_CHECK = 2          # co tyle sekund subskrypcja sprawdza, czy token jest nadal wazny
+_connections = 0
+_guests = 0
 
 
 async def handle_client(
@@ -51,11 +63,23 @@ async def handle_client(
     writer: asyncio.StreamWriter,
 ) -> None:
     """Obsługuje jedno połączenie klienta (Unix socket lub TCP)."""
-    agent = get_agent()
+    global _connections, _guests
+    if _connections >= MAX_CONNECTIONS or _guests >= MAX_GUESTS:
+        writer.close()
+        return
+    _connections += 1
+    _guests += 1
+    guest = True
 
     try:
+        agent = get_agent()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + FIRST_REQUEST_TIMEOUT
         while True:
-            raw = await reader.readline()
+            if guest:
+                raw = await asyncio.wait_for(reader.readline(), max(0.0, deadline - loop.time()))
+            else:
+                raw = await reader.readline()
             if not raw:
                 break
 
@@ -68,6 +92,9 @@ async def handle_client(
             except json.JSONDecodeError as exc:
                 await _send(writer, _error(tr(f"Błąd JSON: {exc}", f"JSON error: {exc}")))
                 continue
+            if not isinstance(request, dict):
+                await _send(writer, _error(tr("Zadanie musi byc obiektem JSON.", "Request must be a JSON object.")))
+                continue
 
             session_id = str(request.get("session_id", "default"))
             interface = str(request.get("interface", "cli"))
@@ -79,6 +106,11 @@ async def handle_client(
                 await _send(writer, _error(tr("Blad: Nieprawidlowy token autoryzacji.", "Error: invalid authorization token."), "auth"))
                 continue
             identity, role = auth
+            if guest:
+                guest = False
+                _guests -= 1
+            if role != "admin":
+                interface = bound_interface(interface, identity)
             # Sesja nalezy do klienta, ktory ja zalozyl — inny token nie przeczyta jej historii
             # ani nie zatwierdzi cudzej operacji, nawet znajac session_id.
             if not agent.owns(session_id, identity):
@@ -91,12 +123,17 @@ async def handle_client(
                     await _send(writer, _error(tr("Rola viewer: tylko odczyt — nie mozesz zatwierdzac zmian.",
                                                   "Viewer role: read-only — you cannot approve changes.")))
                     continue
-                await _stream(writer, agent.confirm(session_id, bool(request["confirm"])))
+                confirmed = request["confirm"]
+                confirm_id = request.get("confirm_id", "")
+                if type(confirmed) is not bool or not isinstance(confirm_id, str):
+                    await _send(writer, _error(tr("Nieprawidlowa decyzja potwierdzenia.", "Invalid confirmation decision.")))
+                    continue
+                await _stream(writer, agent.confirm(session_id, confirmed, confirm_id=confirm_id))
                 continue
 
             # Subskrypcja zdarzen czuwania — polaczenie zostaje otwarte do rozlaczenia klienta
             if request.get("command") == "subscribe":
-                await _subscribe(reader, writer, request.get("since"))
+                await _subscribe(reader, writer, request, auth, interface)
                 break
 
             # Komendy klientow: /server, /skille, /mapa... i skille jako komendy
@@ -119,7 +156,7 @@ async def handle_client(
             await _stream_chat(writer, agent, session_id, message, interface, owner=identity, role=role,
                                attachments=uploads)
 
-    except ConnectionResetError:
+    except (ConnectionError, asyncio.TimeoutError):
         pass
     except Exception as exc:
         try:
@@ -127,11 +164,23 @@ async def handle_client(
         except Exception:
             pass
     finally:
+        _connections -= 1
+        if guest:
+            _guests -= 1
         try:
             writer.close()
             await writer.wait_closed()
         except Exception:
             pass
+
+
+def bound_interface(interface: str, identity: str) -> str:
+    """
+    Interfejs klienta bez roli admin, przypiety do tozsamosci tokenu: `telegram:42@viewer-<skrot>`. Klient z tokenem
+    viewer nie podszyje sie tak pod `cli:kuba` ani `telegram:<admin>` (przypomnienia, skrzynka, notatka VIBE).
+    """
+    shown = re.sub(r"[^A-Za-z0-9:_.-]+", "-", interface.split("@", 1)[0])[:64].strip("-") or "cli"
+    return f"{shown}@viewer-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
 
 
 def _authorize(request: dict) -> tuple[str, str] | None:
@@ -147,10 +196,10 @@ def event_frame(event) -> dict:
         return {"response": "", "status": "ok", "done": False, "attachment": event.to_wire()}
     if isinstance(event, (Progress, Activity)):
         return {"response": "", "status": "ok", "done": False, "event": event.to_wire()}
+    if isinstance(event, ConfirmationPrompt):
+        return {"response": str(event), "status": "confirm", "done": False, "confirm_id": event.confirm_id}
     chunk = str(event)
-    if "[POTWIERDZ]" in chunk and any(phrase in chunk for phrase in CONFIRM_PHRASES):
-        status = "confirm"
-    elif "[BLAD]" in chunk or "[ODMOWA]" in chunk:
+    if "[BLAD]" in chunk or "[ODMOWA]" in chunk:
         status = "error"
     else:
         status = "ok"
@@ -159,17 +208,18 @@ def event_frame(event) -> dict:
 
 async def _stream(writer, events, texts: list[str] | None = None) -> int:
     count = 0
-    async for event in events:
-        count += 1
-        if texts is not None and isinstance(event, str):
-            texts.append(event)
-        await _send(writer, event_frame(event))
+    async with aclosing(events):
+        async for event in events:
+            count += 1
+            if texts is not None and isinstance(event, str):
+                texts.append(event)
+            await _send(writer, event_frame(event))
     await _send(writer, {"response": "", "status": "ok", "done": True})
     return count
 
 
 async def _stream_chat(writer, agent, session_id: str, message: str, interface: str, *,
-                       generated: bool = False, owner: str = "", role: str = "admin",
+                       generated: bool = False, tainted: bool = False, owner: str = "", role: str = "admin",
                        attachments: list | None = None) -> list[str]:
     """Przekazuje wiadomosc agentowi i streamuje odpowiedz (JSON lines, ostatnia z done=true). Zwraca teksty."""
     files = f" (+{len(attachments)} zal.)" if attachments else ""
@@ -177,6 +227,8 @@ async def _stream_chat(writer, agent, session_id: str, message: str, interface: 
     kwargs: dict = {"owner": owner, "role": role}
     if generated:
         kwargs["generated"] = True
+    if tainted:
+        kwargs["tainted"] = True
     if attachments:
         kwargs["attachments"] = attachments
     texts: list[str] = []
@@ -227,12 +279,12 @@ async def _handle_command(writer, agent, request: dict, session_id: str, interfa
             await _stream_chat(writer, agent, session_id, message, interface, generated=True, **chat_as)
         elif command in ("status", "overview"):
             # stan serwera bez modelu: od razu i za darmo; tekst w `response` dla starszych klientow
-            data = await _overview(interface)
+            data = await _overview(interface, role=role)
             if command == "status":
                 await _send(writer, {"response": data["text"], "status": "ok", "done": False})
             await _send(writer, _data(data))
         elif command == "feed":
-            await _feed(writer, request, interface)
+            await _feed(writer, request, interface, role)
         elif command == "feed_act":
             await _feed_act(writer, agent, request, session_id, interface, identity, role)
         elif command == "prefs":
@@ -273,7 +325,10 @@ async def _handle_command(writer, agent, request: dict, session_id: str, interfa
             # DIRECTORY, skilli, VIBE i alertow. Tylko wlasna sesja (agent.owns() sprawdzone wyzej).
             await _send(writer, _data({"cleared": agent.delete_session(session_id)}))
         elif command == "vibe":
-            if args.lower() in ("reset", "wyczysc", "wyczyść"):
+            if role != "admin":
+                await _send(writer, _error(tr("Notatka VIBE jest dostepna tylko dla administratora.",
+                                              "The VIBE note is available only to administrators.")))
+            elif args.lower() in ("reset", "wyczysc", "wyczyść"):
                 removed = memory.reset_vibe(user_key)
                 await _send(writer, _data({"content": "", "reset": removed}))
             else:
@@ -282,7 +337,7 @@ async def _handle_command(writer, agent, request: dict, session_id: str, interfa
             watcher = get_watcher()
             await _send(writer, _data({
                 "active": [a.to_event() for a in watcher.active.values()],
-                "recent": watcher.notifier.history[-10:],
+                "recent": [e for e in watcher.notifier.history if _visible_event(e, role, interface)][-10:],
                 "enabled": settings.WATCH_ENABLED,
                 "subscribers": watcher.notifier.subscribers,
             }))
@@ -316,7 +371,8 @@ async def _handle_command(writer, agent, request: dict, session_id: str, interfa
             message = prompt("INVESTIGATE_ALERT_MESSAGE").format(title=alert["title"], detail=alert["detail"])
             message += incidents.context_for(alert.get("key", ""))
             message += await _recent_changes_context()
-            texts = await _stream_chat(writer, agent, session_id, message, interface, generated=True, **chat_as)
+            texts = await _stream_chat(writer, agent, session_id, message, interface, generated=True, tainted=True,
+                                       **chat_as)
             # Ustalenia agenta zostaja przy incydencie — nastepnym razem beda punktem wyjscia.
             answer = next((t for t in reversed(texts) if t.strip() and not t.lstrip().startswith("[")), "")
             incidents.note_investigation(alert.get("key", ""), answer)
@@ -359,7 +415,8 @@ async def _handle_command(writer, agent, request: dict, session_id: str, interfa
             await _send(writer, _data({"rpc": await mcp_handle(request.get("rpc"), Caller(identity, role))}))
         elif command == "approvals":
             from backend.core.approvals import get_approvals
-            await _send(writer, _data({"pending": [a.to_event() for a in get_approvals().pending()]}))
+            pending = get_approvals().pending() if role == "admin" else []
+            await _send(writer, _data({"pending": [a.to_event() for a in pending]}))
         elif command == "approve":
             await _approve(writer, request, identity, role)
         elif command == "incidents":
@@ -433,7 +490,7 @@ async def _undo(writer, request: dict, interface: str) -> None:
     await _send(writer, _data({"id": entry.id, "text": await journal.rollback(entry, interface)}))
 
 
-async def _overview(interface: str) -> dict:
+async def _overview(interface: str, *, role: str = "admin") -> dict:
     """Stan serwera bez LLM (core/overview.py): pulpit pipe web, /status w CLI i na Telegramie."""
     from backend.core import feed, infra, overview, projects
 
@@ -445,12 +502,13 @@ async def _overview(interface: str) -> dict:
                "status": states.get(p.name, {}).get("status", "none"), "source": p.url} for p in found]
     return overview.build(
         active=list(watcher.active.values()), checks_report=watcher.checks_report, containers=containers,
-        projects=listed, unread=feed.unread(memory.vibe_key(interface)), usage_today=usage.day_summary(),
+        projects=listed, unread=feed.unread(memory.vibe_key(interface), include_login=role == "admin"),
+        usage_today=usage.day_summary(),
         hostname=infra.host_identity()[0], disk_pct=settings.WATCH_DISK_PCT, mem_pct=settings.WATCH_MEM_PCT,
         load_factor=settings.WATCH_LOAD_FACTOR)
 
 
-async def _feed(writer, request: dict, interface: str) -> None:
+async def _feed(writer, request: dict, interface: str, role: str) -> None:
     """
     Skrzynka (core/feed.py): wiadomosci, ktore Pipe wyslal sam, z liczba nowych dla tego odbiorcy. `args: seen` —
     przeczytane; `since` (znacznik czasu) — tylko nowsze (CLI sprawdza tak w tle, czy cos przyszlo).
@@ -464,10 +522,10 @@ async def _feed(writer, request: dict, interface: str) -> None:
         since = float(request.get("since")) if request.get("since") not in (None, "") else None
     except (TypeError, ValueError):
         since = None
-    data = feed.listing(user)
+    data = feed.listing(user, include_login=role == "admin")
     if since is not None:
         data["items"] = [i for i in data["items"] if i["ts"] > since]
-    data["text"] = feed.text_list(user)
+    data["text"] = feed.text_list(user, include_login=role == "admin")
     data["prefs"] = feed.prefs(get_watcher().feed_defaults()).to_data()
     await _send(writer, _data(data))
 
@@ -485,12 +543,12 @@ async def _feed_act(writer, agent, request: dict, session_id: str, interface: st
         index = int(request.get("action"))
     except (TypeError, ValueError):
         index = -1
-    if item is None or not 0 <= index < len(item.actions):
+    if item is None or (role != "admin" and item.type == "login") or not 0 <= index < len(item.actions):
         await _send(writer, _error(tr("Nie znam tej wiadomosci albo przycisku.", "I do not know this message or button.")))
         return
     action = item.actions[index]
     kind, label = action.get("kind"), str(action.get("label", ""))
-    if action.get("admin") and role != "admin":
+    if role != "admin" and (action.get("admin") or kind in ("snooze", "mute", "dismiss")):
         await _send(writer, _error(tr("To moze zrobic tylko administrator.", "Only an administrator can do this.")))
         return
     if item.done and kind in ("command", "message"):
@@ -511,11 +569,14 @@ async def _feed_act(writer, agent, request: dict, session_id: str, interface: st
         feed.mark_done(item.id, label)
         await _send(writer, _data({"id": item.id, "done": label}))
     elif kind == "message":
-        feed.mark_done(item.id, label)
+        if role == "admin":
+            feed.mark_done(item.id, label)
         text = str((action.get("args") or {}).get("text", "")).strip()
-        await _stream_chat(writer, agent, session_id, text, interface, generated=True, owner=identity, role=role)
+        await _stream_chat(writer, agent, session_id, text, interface, generated=True, tainted=True,
+                           owner=identity, role=role)
     elif kind == "command" and action.get("command") in FEED_COMMANDS:
-        feed.mark_done(item.id, label)
+        if role == "admin":
+            feed.mark_done(item.id, label)
         await _handle_command(writer, agent, {**(action.get("args") or {}), "command": action["command"]},
                               session_id, interface, identity, role)
     else:
@@ -930,7 +991,7 @@ async def _audit_fix_all(writer, agent, session_id: str, interface: str, identit
                           f"Nothing to fix: the score is {audit.score}/100 ({audit.grade}).") + "\n\n" + data["text"]
         await _send(writer, _data(data))
         return
-    await _stream_chat(writer, agent, session_id, fix_all_message(audit), interface, generated=True,
+    await _stream_chat(writer, agent, session_id, fix_all_message(audit), interface, generated=True, tainted=True,
                        owner=identity, role=role)
 
 
@@ -1246,8 +1307,17 @@ async def _reminders(writer, request: dict, interface: str, role: str) -> None:
         reminders.remove(found.id)
         get_watcher().reminders_changed()
         await audit.log_file_write(interface, f"reminders.json#{found.id} (cancel)", 0)
-    claimed = reminders.claim(interface.split(":", 1)[0]) if request.get("claim") else []
     items = reminders.load_reminders()
+    if role == "admin":
+        claimed = reminders.claim(interface.split(":", 1)[0]) if request.get("claim") else []
+    else:
+        # viewer widzi i odbiera tylko przypomnienia ustawione z wlasnego (przypietego do tokenu) interfejsu
+        items = [item for item in items if reminders.owned_by(item, interface)]
+        claimed = [item for item in items if item.fired] if request.get("claim") else []
+        for item in claimed:
+            reminders.remove(item.id)
+    if claimed:
+        items = [item for item in reminders.load_reminders() if role == "admin" or reminders.owned_by(item, interface)]
     await _send(writer, _data({
         "text": reminders.render_list(items),
         "reminders": [{"id": r.id, "due": r.when, "kind": r.kind, "text": r.text, "fired": r.fired} for r in items],
@@ -1356,35 +1426,57 @@ async def _send_infra_diagram(writer, title: str) -> None:
     await _send(writer, {"response": "", "status": "ok", "done": True, "data": {"summary": found.summary()}})
 
 
-async def _subscribe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, since=None) -> None:
+def _visible_event(event: dict, role: str, interface: str) -> bool:
+    if role == "admin":
+        return True
+    kind = event.get("type")
+    if kind == "reminder":
+        return event.get("to") == interface
+    return kind not in ("login", "approval")
+
+
+async def _subscribe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, request: dict,
+                     auth: tuple[str, str], interface: str) -> None:
     """
     Przesyla zdarzenia czuwania (alerty, raporty rutyn) do rozlaczenia klienta. `since` (czas `ts` ostatniego
     zdarzenia, ktore klient widzial) — najpierw to, co go ominelo od tamtej chwili (np. podczas restartu backendu).
     """
     from backend.core import views
 
-    notifier = get_watcher().notifier
-    queue = notifier.subscribe()
-    missed = notifier.missed(since) if since is not None else []   # bez await miedzy subscribe a historia: bez dubli
-    await _send(writer, {"response": "", "status": "ok", "done": False, "event": {"type": "subscribed", "lang": lang(), "lang_chosen": i18n.chosen(),
-                                                                     "view": views.current(), "view_chosen": views.chosen(),
-                                                                     "ts": round(time.time(), 3)}})
-    for event in missed:
-        await _send(writer, {"response": "", "status": "ok", "done": False, "event": event})
-    get_watcher().reminders_changed()      # przypomnienia, ktore odpalily, gdy nikt nie sluchal
-    closed = asyncio.ensure_future(reader.read(1))
+    watcher = get_watcher()
+    notifier = watcher.notifier
+
+    def visible(event: dict) -> bool:
+        return _visible_event(event, auth[1], interface)
+
+    queue = notifier.subscribe(visible)
+    closed = asyncio.create_task(reader.read(1))
+    getter = None
     try:
+        missed = notifier.missed(request.get("since"))
+        await _send(writer, {"response": "", "status": "ok", "done": False,
+                             "event": {"type": "subscribed", "lang": lang(), "lang_chosen": i18n.chosen(),
+                                       "view": views.current(), "view_chosen": views.chosen(),
+                                       "ts": round(time.time(), 3)}})
+        for event in missed:
+            if _authorize(request) != auth:
+                return
+            if visible(event):
+                await _send(writer, {"response": "", "status": "ok", "done": False, "event": event})
+        watcher.reminders_changed()
+        getter = asyncio.create_task(queue.get())
         while True:
-            getter = asyncio.ensure_future(queue.get())
-            done, _ = await asyncio.wait({closed, getter}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({closed, getter}, timeout=SUBSCRIPTION_CHECK,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if closed in done or _authorize(request) != auth:
+                return
             if getter in done:
                 await _send(writer, {"response": "", "status": "ok", "done": False, "event": getter.result()})
-            else:
-                getter.cancel()
-            if closed in done:
-                return
+                getter = asyncio.create_task(queue.get())
     finally:
         closed.cancel()
+        if getter is not None:
+            getter.cancel()
         notifier.unsubscribe(queue)
 
 
