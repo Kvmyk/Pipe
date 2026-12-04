@@ -436,3 +436,84 @@ class TestSocketDirs:
             text = (root / name).read_text(encoding="utf-8")
             assert "- /tmp:/tmp" not in text and "/run/pipe:/run/pipe" in text
         assert "AGENT_SOCKET=/run/pipe/vps-agent.sock" in (root / "docker-compose.yml").read_text(encoding="utf-8")
+
+
+# ─── 7. web_fetch: polaczenie z adresem sprawdzonym przy laczeniu ───────────
+
+@pytest.fixture
+def local_http():
+    import http.server
+    import threading
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append(self.headers.get("Host"))
+            body = b"<html><title>t</title><p>lokalna tajemnica</p></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1], seen
+    server.shutdown()
+
+
+def test_dns_rebinding_cannot_reach_loopback(local_http, monkeypatch):
+    import socket
+
+    from backend.core import websearch
+
+    port, seen = local_http
+    answers = iter([[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port))]])
+
+    def rebinding(host, p, *args, **kwargs):          # pierwsza odpowiedz publiczna, kazda nastepna — loopback
+        return next(answers, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))])
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding)
+    with pytest.raises(websearch.WebError):
+        websearch._fetch_sync(f"http://rebind.example:{port}/")
+    assert seen == []                                  # lokalna usluga nie dostala zadania
+
+
+def test_fetch_connects_to_the_validated_address_with_original_host(local_http, monkeypatch):
+    import socket
+
+    from backend.core import websearch
+
+    port, seen = local_http
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        lambda host, p, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))])
+    monkeypatch.setattr(websearch, "_public", lambda address: True)    # udajemy, ze 127.0.0.1 to adres publiczny
+    page = websearch._fetch_sync(f"http://pinned.example:{port}/")
+    assert "lokalna tajemnica" in page.text and seen == [f"pinned.example:{port}"]
+
+
+def test_fetch_ignores_proxy_environment(monkeypatch):
+    import urllib.request
+
+    from backend.core import websearch
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    built = []
+    real = urllib.request.build_opener
+
+    def spy(*handlers):
+        built.extend(handlers)
+        return real(*handlers)
+
+    monkeypatch.setattr(urllib.request, "build_opener", spy)
+    request = urllib.request.Request("http://example.invalid/")
+    with pytest.raises(Exception):
+        websearch._open(request, 1)
+    proxies = [h for h in built if isinstance(h, urllib.request.ProxyHandler)]
+    assert proxies and proxies[0].proxies == {}
