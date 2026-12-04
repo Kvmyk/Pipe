@@ -346,7 +346,9 @@ _UNIT_DIRS = ("/etc/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/
 
 
 def _untrusted_unit(unit: str) -> bool:
-    name = unit if "." in unit else unit + ".service"
+    suffixes = (".service", ".socket", ".target", ".device", ".mount", ".automount", ".swap",
+                ".timer", ".path", ".slice", ".scope")
+    name = unit if unit.endswith(suffixes) else unit + ".service"
     names = [name]
     if "@" in name:
         names.append(name.split("@", 1)[0] + "@." + name.rsplit(".", 1)[-1])
@@ -598,11 +600,22 @@ def _files(program: str, tokens: list[str], segment: str, ctx: Context, command:
             except OSError:
                 pass
     if program == "ln":
-        # Rutynowy przypadek to wlaczenie konfiguracji w tym samym katalogu serwera WWW.
         operands = _positional(args)
-        if (len(operands) != 2 or any(a.startswith("-") and a not in ("-s", "--symbolic", "--") for a in args)
-                or not all(p.startswith("/") and _WEB_CONF.match(os.path.normpath(p)) for p in operands)):
+        if len(operands) != 2 or any(a.startswith("-") and a not in ("-s", "--symbolic", "--") for a in args):
             return _why("access")
+        source, dest = operands
+        dest = _host(dest, ctx)
+        if "-s" in args or "--symbolic" in args:
+            parent = dest if os.path.isdir(runtime.to_local(dest)) else os.path.dirname(dest)
+            source = os.path.join(parent, source)
+        source = _host(source, ctx)
+        try:
+            resolved = runtime.to_host(security.resolve_local(runtime.to_local(source)))
+        except (OSError, RuntimeError, ValueError):
+            return _why("access")
+        why = path_reason(source, ctx) or path_reason(resolved, ctx)
+        if why:
+            return why
     if program == "rm" and any(a.startswith("-") and not a.startswith("--") and "r" in a.lower() or a == "--recursive"
                                for a in args):
         return _why("delete")

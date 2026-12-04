@@ -161,12 +161,14 @@ async def handle_write_file(
         return
 
     # Zapis pliku zawsze wymaga potwierdzenia — pokazujemy uzytkownikowi, CO sie zmieni
-    plan = await safety.plan_for_write(runtime.to_host(local))
+    warning = startup_file_warning(host) or startup_file_warning(real_host)
+    plan = await safety.plan_for_write(real_host)
     session.pending_confirmation = ConfirmationRequest(
         tool_call_id=tool_call.id,
         tool_name="write_file",
         command=f"write_file(path={host}, content=<{len(content)} znakow>)",
         classification="confirm",
+        auto=False if warning else None,
         file_path=local,
         file_content=content,
         plan=plan,
@@ -175,7 +177,6 @@ async def handle_write_file(
     message = [tr(f"[POTWIERDZ] Zapis pliku {as_code(host)} ({len(content)} znakow, {lines} linii)",
                   f"[POTWIERDZ] Writing the file {as_code(host)} ({len(content)} characters, {lines} lines) "
                   "requires confirmation")]
-    warning = startup_file_warning(host) or startup_file_warning(runtime.to_host(local))
     if warning:
         message.append(tr(f"UWAGA: {warning}", f"WARNING: {warning}"))
     message.append(preview_change(local, content))

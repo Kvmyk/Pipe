@@ -50,6 +50,10 @@ def test_unit_origin(tmp_path, monkeypatch):
     (units / "example.service").symlink_to(tmp_path / "outside")
     assert autonomy.command_reason("systemctl restart example")
     (units / "example.service").unlink()
+    transient = tmp_path / "run/systemd/system/site.test.service"
+    transient.parent.mkdir(parents=True)
+    transient.touch()
+    assert autonomy.command_reason("systemctl restart site.test")
     (units / "example.service").touch()
     assert not autonomy.command_reason("systemctl restart example")
 
@@ -80,7 +84,7 @@ async def test_bounded_streams(monkeypatch):
     from backend.core import executor
     monkeypatch.setattr(executor, "MAX_OUTPUT_BYTES", 13)
     out, err, code = await executor.execute("head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2")
-    assert (out, err, code) == ("\\0" * 13, "\\0" * 13, 0)
+    assert (out, err, code) == ("\0" * 13, "\0" * 13, 0)
 
 
 @pytest.mark.asyncio
@@ -90,5 +94,22 @@ async def test_bounded_file(tmp_path):
     path.write_text("abcdefghijk")
     assert await executor.read_file(str(path), 11) == "abcdefghijk"
     prefix = await executor.read_file(str(path), 5)
-    assert prefix.startswith("abcde\\n[...")
+    assert prefix.startswith("abcde\n[...")
     assert "fghijk" not in prefix
+
+
+@pytest.mark.asyncio
+async def test_git_alias_requires_confirmation_after_resolution(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.core.session import Session
+
+    monkeypatch.setenv("HOST_ROOT", str(tmp_path))
+    control_dir = tmp_path / "srv/project/.git"
+    control_dir.mkdir(parents=True)
+    (control_dir / "config").symlink_to("../ordinary")
+    session = Session()
+    events = [event async for event in file_ops.handle_write_file(
+        None, session, SimpleNamespace(id="write"), {"path": "/srv/project/.git/config", "content": "test"})]
+    assert events and session.pending_confirmation
+    assert autonomy.reason(session.pending_confirmation)
+    assert not (control_dir.parent / "ordinary").exists()
