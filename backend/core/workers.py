@@ -27,7 +27,7 @@ from backend.core.i18n import prompt, tr
 from backend.core import audit, executor, runtime, targets
 from backend.core.events import Event, Progress
 from backend.core.handlers.common import format_result, reply
-from backend.core.security import classify_command
+from backend.core.security import classify_command, harden_git
 from backend.core.session import Session
 
 WORKER_TOOLS: list[dict] = [
@@ -165,7 +165,8 @@ async def run_worker(
         result.commands += 1
         await notify(f"{name} $ {command[:160]}")
         cwd = runtime.to_local("/") if target.kind == "local" else None
-        stdout, stderr, exit_code = await executor.execute(wrapped, cwd=cwd)
+        # git bez programow z konfiguracji repozytorium (security.harden_git)
+        stdout, stderr, exit_code = await executor.execute(targets.wrap(target, harden_git(command)), cwd=cwd)
         await audit.log_safe(session_.interface, wrapped, exit_code)
         reply(session_, tool_call, format_result(stdout, stderr, exit_code))
         return

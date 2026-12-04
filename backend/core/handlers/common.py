@@ -13,7 +13,7 @@ from typing import Any, AsyncGenerator
 
 from backend.core import audit, executor, runtime, safety
 from backend.core.events import Event
-from backend.core.security import Classification, classify_command
+from backend.core.security import Classification, classify_command, harden_git
 from backend.core.session import ConfirmationRequest, Session
 from backend.core.text import as_code, visible
 from backend.core.i18n import tr
@@ -156,6 +156,8 @@ async def run_classified(
                  f"[POTWIERDZ] {what} requires confirmation: {as_code(shown or command)}") + (f"\n{described}" if described else "")
         return
 
-    stdout, stderr, exit_code = await executor.execute(command, cwd=cwd if cwd is not None else local_cwd(session))
+    # odczyt bez pytania: git nie uruchomi programow z konfiguracji repozytorium (security.harden_git)
+    stdout, stderr, exit_code = await executor.execute(harden_git(command),
+                                                       cwd=cwd if cwd is not None else local_cwd(session))
     await audit.log_safe(session.interface, command, exit_code)
     reply(session, tool_call, format_result(stdout, stderr, exit_code))

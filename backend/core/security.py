@@ -24,6 +24,7 @@ Dopasowanie jest tokenowe (shlex), bez wielkosci liter.
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shlex
 from pathlib import Path
@@ -55,7 +56,9 @@ SAFE_PREFIXES: list[str] = [
     "systemctl cat", "systemctl --failed", "journalctl", "dmesg", "lsmod", "modinfo", "blkid", "swapon --show",
     "systemd-analyze blame", "systemd-analyze time", "systemd-analyze critical-chain",
     # siec
-    "netstat", "ss", "ip a", "ip addr", "ip -br", "ip r", "ip route", "ip link show", "ip -4", "ip -6",
+    # ip: tylko odczyt (show/list/get) — sprawdza _check_ip; dig/host/nslookup/ping/getent/openssl s_client:
+    # tylko cele lokalne (_check_egress) — nazwa albo serwer w internecie to kanal wynoszenia danych
+    "netstat", "ss", "ip",
     "nslookup", "dig", "host", "ping", "traceroute", "tracepath", "getent", "curl", "openssl x509",
     "openssl s_client", "ufw status", "iptables -l", "iptables -s", "iptables -nl", "iptables -nvl",
     "nft list", "certbot certificates", "nginx -t", "nginx -T", "caddy validate", "caddy version",
@@ -107,10 +110,20 @@ SENSITIVE_PATTERNS: list[str] = [
     r"\.(pem|key|p12|pfx)\b",
     r"(^|[/\s'\"=])\.env(\.[\w.-]+)?\b",
     r"\bllm_keys\.json\b",        # klucze API providerow dodane z interfejsu (core/llm.py)
+    r"\bmcp_secrets\.json\b",     # klucze serwerow MCP (core/mcp/registry.py)
+    r"\btokens\.json\b",          # tokeny klientow Pipe (backend/tokens.py)
+    r"\.git-credentials\b", r"\.pgpass\b", r"\.netrc\b", r"\.my\.cnf\b",
+    r"\.aws/credentials\b", r"\.docker/config\.json\b", r"\.kube/config\b",
+    r"/etc/kubernetes/[^\s]*\.conf\b", r"/etc/rancher/k3s/k3s\.yaml\b",
+    r"/var/lib/rancher/k3s/server/(token|node-token|cred)",
+    r"/var/backups/g?shadow",
+    r"/var/lib/docker/containers/[^\s]*config\.v2\.json",   # zmienne srodowiska kontenerow
+    r"/(app|backend)/data/[^\s]*[*?\[]",                   # glob w danych Pipe (sesje, klucze, tokeny)
     # /proc/<pid>/environ|root|cwd|mem — przy `pid: host` to sekrety i katalogi domowe procesow hosta,
     # obejscie read-only /hostfs. Dotyczy tez /hostproc.
     r"/proc/[^/\s]+/(environ|root|cwd|mem|maps|task)\b",
     r"/hostproc/[^/\s]+/(environ|root|cwd|mem|maps|task)\b",
+    r"/(host)?proc/[^/\s]+/[^\s]*[*?\[]",                  # glob w katalogu procesu (/proc/1/*)
     r"\bkubectl\s+get\s+secrets?\b.*-o\s*(yaml|json|jsonpath|go-template)",
     r"\bkubectl\s+get\s+secrets?\b.*--output",
     # Globy w katalogach z sekretami — omijaja wzorce wyzej (np. cat /etc/s*adow)
@@ -161,17 +174,26 @@ def split_command(cmd: str) -> tuple[list[str], bool, bool]:
         Dynamiczna konstrukcja to `$(`, `${`, `$'...'`, backtick, `<(`, `>(` —
         ich wynik (np. `${X:-shadow}`, `$'sh\\x61dow'`) nie jest znany przed wykonaniem.
     """
-    segments: list[str] = []
+    spans, writes, dynamic = _lex(cmd)
+    return [cmd[start:end] for start, end in spans], writes, dynamic
+
+
+def _lex(cmd: str) -> tuple[list[tuple[int, int]], bool, bool]:
+    """Jak split_command, ale segmenty jako (poczatek, koniec) w `cmd` — harden_git wstawia w nie flagi."""
+    spans: list[tuple[int, int]] = []
     buf: list[str] = []
     writes = dynamic = False
     quote: str | None = None
     i = 0
     n = len(cmd)
+    start = 0
 
     def flush() -> None:
-        segment = "".join(buf).strip()
+        raw = "".join(buf)                  # buf to zawsze cmd[start:i] — operatory do niego nie trafiaja
+        segment = raw.strip()
         if segment:
-            segments.append(segment)
+            lead = len(raw) - len(raw.lstrip())
+            spans.append((start + lead, start + lead + len(segment)))
         buf.clear()
 
     while i < n:
@@ -208,10 +230,12 @@ def split_command(cmd: str) -> tuple[list[str], bool, bool]:
         if ch in ";\n" or cmd.startswith("&&", i) or cmd.startswith("||", i):
             flush()
             i += 2 if cmd.startswith(("&&", "||"), i) else 1
+            start = i
             continue
         if ch == "|":
             flush()
             i += 2 if cmd.startswith("|&", i) else 1
+            start = i
             continue
         if ch == "&":
             # `2>&1` i `&>/dev/null` to przekierowania, nie tlo
@@ -222,11 +246,12 @@ def split_command(cmd: str) -> tuple[list[str], bool, bool]:
                 continue
             flush()
             i += 1
+            start = i
             continue
         if ch == ">":
             # `N>`, `&>` — cofnij sie do poczatku operatora
-            start = i - 1 if i and (cmd[i - 1].isdigit() or cmd[i - 1] == "&") else i
-            if not (i and cmd[i - 1] == ">") and not _HARMLESS_REDIRECT.match(cmd[start:]):
+            op = i - 1 if i and (cmd[i - 1].isdigit() or cmd[i - 1] == "&") else i
+            if not (i and cmd[i - 1] == ">") and not _HARMLESS_REDIRECT.match(cmd[op:]):
                 writes = True
         buf.append(ch)
         i += 1
@@ -234,7 +259,7 @@ def split_command(cmd: str) -> tuple[list[str], bool, bool]:
     flush()
     if quote:
         dynamic = True  # niezamkniety cudzyslow — nie ufamy podzialowi
-    return segments, writes, dynamic
+    return spans, writes, dynamic
 
 
 def _tokens(segment: str) -> list[str] | None:
@@ -244,7 +269,128 @@ def _tokens(segment: str) -> list[str] | None:
         return None
 
 
+def _word_spans(segment: str) -> list[tuple[int, int]]:
+    """Slowa segmentu jako (poczatek, koniec) — granice na bialych znakach poza cudzyslowami."""
+    words: list[tuple[int, int]] = []
+    begin: int | None = None
+    quote: str | None = None
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"':
+                i += 1
+            i += 1
+            continue
+        if ch.isspace():
+            if begin is not None:
+                words.append((begin, i))
+                begin = None
+            i += 1
+            continue
+        if begin is None:
+            begin = i
+        if ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        i += 1
+    if begin is not None:
+        words.append((begin, n))
+    return words
+
+
+def _input_redirect(segment: str) -> bool:
+    """Czy segment czyta wejscie z pliku albo tekstu (`<`, `<<`, `<<<`) poza cudzyslowami."""
+    quote: str | None = None
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"':
+                i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch == "<" and not segment.startswith("<(", i):
+            return True
+        i += 1
+    return False
+
+
+# Nadpisania konfiguracji dla odczytow gita wykonywanych bez pytania: konfiguracja repozytorium (.git/config,
+# include) moze wskazac program uruchamiany przy `git status`/`diff`/`log` (core.fsmonitor, pager, hooki,
+# sshCommand, askPass, gpg.program, transport ext::). `-c` z linii komend wygrywa z konfiguracja repozytorium.
+# safe.bareRepository=explicit: katalog z samymi plikami HEAD/config/objects nie jest repozytorium bez --git-dir.
+GIT_READ_OVERRIDES = (
+    "core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "core.sshCommand=ssh", "core.askPass=",
+    "core.gitProxy=", "credential.helper=", "gpg.program=gpg", "protocol.ext.allow=never",
+    "safe.bareRepository=explicit",
+)
+# Podkomendy z diffem: zewnetrzny diff i textconv (sterownik z .gitattributes + konfiguracji) wylaczone
+_GIT_DIFF_SUBS = frozenset({"diff", "log", "show", "whatchanged"})
+
+
+def harden_git(command: str) -> str:
+    """
+    Komenda z dopisanymi nadpisaniami GIT_READ_OVERRIDES po kazdym wywolaniu `git` na poczatku segmentu
+    (i `--no-ext-diff --no-textconv` po podkomendzie z diffem). Dla komend wykonywanych bez pytania (safe):
+    przejety model nie moze przygotowac repozytorium, ktorego konfiguracja uruchomi program przy odczycie.
+    """
+    spans, _writes, _dynamic = _lex(command)
+    inserts: list[tuple[int, str]] = []
+    flags = " ".join(f"-c {shlex.quote(item)}" for item in GIT_READ_OVERRIDES)
+    for start, end in spans:
+        segment = command[start:end]
+        words = _word_spans(segment)
+        values = []
+        for begin, finish in words:
+            parsed = _tokens(segment[begin:finish])
+            values.append(parsed[0] if parsed and len(parsed) == 1 else None)
+        if not values or values[0] is None or os.path.basename(values[0]) != "git":
+            continue
+        inserts.append((start + words[0][1], f" {flags}"))
+        i = 1
+        while i < len(values):
+            value = values[i]
+            if value in ("-C", "--git-dir", "--work-tree", "--namespace"):
+                i += 2
+                continue
+            if value is not None and value.startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(values) and values[i] in _GIT_DIFF_SUBS:
+            inserts.append((start + words[i][1], " --no-ext-diff --no-textconv"))
+    for position, text in sorted(inserts, reverse=True):
+        command = command[:position] + text + command[position:]
+    return command
+
+
 # ─── Analiza argumentow rozpoznanych odczytow ───────────────────────────────
+
+def _git_url_external(repo: str) -> bool:
+    """Czy repozytorium podane gitowi to adres obcego hosta (nazwa remote i sciezka lokalna — nie)."""
+    if "::" in repo:
+        return True                                 # transport <nazwa>::<adres> (ext:: uruchamia program)
+    match = re.match(r"^([a-z][a-z0-9+.-]*)://", repo, re.IGNORECASE)
+    if match:
+        if match.group(1).lower() == "file":
+            return False
+        host = _url_host(repo)
+        return not host or "#" in repo or "\\" in repo or not _host_is_local(host)
+    if repo.startswith(("/", "./", "../", "~")):
+        return False
+    scp = re.match(r"^(?:[^@/:]+@)?(\[[^\]]*\]|[^:/]+):", repo)    # [user@]host:sciezka
+    if scp:
+        return not _host_is_local(scp.group(1))
+    return False
+
 
 def _check_git(tokens: list[str]) -> Classification:
     """`git [-C dir] <sub> ...` — opcje globalne nie moga ukryc zapisu."""
@@ -253,10 +399,12 @@ def _check_git(tokens: list[str]) -> Classification:
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg in ("-C", "--git-dir", "--work-tree", "--namespace"):
+        if arg in ("--git-dir", "--work-tree") or arg.startswith(("--git-dir=", "--work-tree=")):
+            return "confirm"  # katalog gita z dowolnego miejsca — jego konfiguracja moze uruchamiac programy
+        if arg in ("-C", "--namespace"):
             i += 2
             continue
-        if arg.startswith(("--git-dir=", "--work-tree=", "--namespace=")):
+        if arg.startswith("--namespace="):
             i += 1
             continue
         if arg in ("-c", "--exec-path") or arg.startswith(("-c", "--config-env", "--exec-path")):
@@ -274,7 +422,12 @@ def _check_git(tokens: list[str]) -> Classification:
     for arg in sub_args:
         name = arg.split("=", 1)[0].lower()
         if name in ("--upload-pack", "--receive-pack", "--exec", "-o", "--open-files-in-pager", "--output",
-                    "--to-command", "--ext-diff") or name.startswith("-o"):
+                    "--to-command", "--ext-diff", "--textconv", "--filters") or name.startswith("-o"):
+            return "confirm"
+    if sub in ("ls-remote", "fetch") or (sub == "remote" and sub_args[:1] == ["show"]):
+        # repozytorium podane adresem: zapytanie do obcego hosta niesie dane w adresie (wynoszenie danych)
+        positional = [a for a in (sub_args[1:] if sub == "remote" else sub_args) if not a.startswith("-")]
+        if any(_git_url_external(a) for a in positional[:1]):
             return "confirm"
     if sub == "branch":
         # Tylko listowanie: `git branch`, `-a`, `-r`, `-v`, `--list wzorzec`, `--contains X`...
@@ -362,9 +515,9 @@ def _host_is_local(host: str) -> bool:
 
 def _url_host(token: str) -> str | None:
     """Host z argumentu-URL-a curl (`https://h/p`, `h:443/p`, `h/p`, `h`)."""
-    import re as _re
-    value = _re.sub(r"^[a-z][a-z0-9+.-]*://", "", token, flags=_re.IGNORECASE)
-    value = value.split("/", 1)[0].split("?", 1)[0]
+    value = re.sub(r"^[a-z][a-z0-9+.-]*://", "", token, flags=re.IGNORECASE)
+    # Czesc hosta konczy sie jak w curl na /, ?, # albo \ — `http://S.evil.com#@localhost` laczy sie z evil.com
+    value = re.split(r"[/?#\\]", value, maxsplit=1)[0]
     if value.startswith("["):                       # IPv6 w nawiasach
         return value[: value.find("]") + 1]
     if "@" in value:                                # user:pass@host
@@ -380,6 +533,7 @@ def _check_curl(tokens: list[str], also_local: frozenset[str] | set[str] = froze
     method = "GET"
     skip = False
     hosts: list[str] = []
+    urls: list[str] = []
     for i, token in enumerate(tokens[1:], start=1):
         low = token.lower()
         name, _, inline = low.partition("=")
@@ -412,16 +566,22 @@ def _check_curl(tokens: list[str], also_local: frozenset[str] | set[str] = froze
             skip = True
         elif token.startswith("-X") and len(token) > 2:
             method = token[2:]
-        elif name == "--url" and inline:
-            host = _url_host(inline)
-            if host:
-                hosts.append(host)
+        elif flag == "--url":
+            urls.append(value if has_value else (tokens[i + 1] if i + 1 < len(tokens) else ""))
+            skip = not has_value
         elif token in _CURL_VALUE_FLAGS:
             skip = True
         elif not token.startswith("-"):
-            host = _url_host(token)
-            if host:
-                hosts.append(host)
+            urls.append(token)
+    for url in urls:
+        # `#` i `\` przesuwaja koniec hosta, `{}` to globbing curl (kilka adresow w jednym) — nie zgadujemy
+        if any(c in url for c in "#\\{}"):
+            return "confirm"
+        host = _url_host(url)
+        if host:
+            hosts.append(host)
+        elif url:
+            return "confirm"
     if method.upper() not in ("GET", "HEAD", "OPTIONS"):
         return "confirm"
     if any(not (_host_is_local(host) or host.lower() in also_local) for host in hosts):
@@ -507,12 +667,13 @@ def _check_docker_exec(tokens: list[str], depth: int = 0) -> Classification:
         flag = rest[j]
         if flag in ("-i", "-t", "-it", "-ti", "--interactive", "--tty", "-T", "--no-TTY"):
             j += 1
-        elif flag in ("-u", "--user", "-w", "--workdir", "-e", "--env") and j + 1 < len(rest):
+        elif flag in ("-u", "--user", "-w", "--workdir") and j + 1 < len(rest):
             j += 2
-        elif flag.startswith(("--user=", "--workdir=", "--env=")):
+        elif flag.startswith(("--user=", "--workdir=")):
             j += 1
         else:
-            return "confirm"                        # --privileged, -d, --index i inne
+            # --privileged, -d, --index; -e/--env: BASH_ENV, PATH, LD_PRELOAD wskazuja kod wykonywany w kontenerze
+            return "confirm"
     inner = rest[j + 1:]
     if not inner or depth > 1:
         return "confirm"
@@ -545,6 +706,183 @@ def _kubectl_dumps_secret(tokens: list[str]) -> bool:
     return False
 
 
+# ip: opcje globalne bez wykonywania (-b/-batch, -force, -n/-netns, -all — confirm) i obiekty; czasownik tylko odczyt.
+_IP_OPTIONS = frozenset({"-4", "-6", "-0", "-br", "-brief", "-c", "-color", "-d", "-details", "-s", "-stats",
+                         "-statistics", "-o", "-oneline", "-j", "-json", "-p", "-pretty", "-h", "-human",
+                         "-human-readable", "-r", "-resolve", "-t", "-timestamp", "-ts", "-tshort", "-iec", "-V",
+                         "-Version"})
+_IP_READ_VERBS = frozenset({"show", "list", "lst", "ls", "get"})
+
+
+def _check_ip(tokens: list[str]) -> Classification:
+    """`ip [opcje] OBIEKT [show|list|get ...]` — bez czasownika to show; add/del/set/flush/netns exec — confirm."""
+    args = tokens[1:]
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] not in _IP_OPTIONS and not args[i].startswith("-c="):
+            return "confirm"
+        i += 1
+    if i >= len(args):
+        return "safe"                               # samo `ip -V`
+    if len(args) > i + 1 and args[i + 1].lower() not in _IP_READ_VERBS:
+        # `ip a dev eth0`, `ip -s link eth0` sa poprawne, ale nie odrozniamy ich od czasownika — pytamy
+        return "confirm"
+    if args[i].lower() in ("netns", "monitor", "mon") and len(args) > i + 1 and args[i + 1] != "list":
+        return "confirm"
+    return "safe"
+
+
+# Typy i klasy rekordow DNS (argument dig/host, ktory nie jest nazwa)
+_DNS_WORDS = frozenset({"A", "AAAA", "ANY", "AXFR", "CAA", "CNAME", "DNSKEY", "DS", "HINFO", "HTTPS", "IXFR", "MX",
+                        "NAPTR", "NS", "NSEC", "NSEC3", "PTR", "RRSIG", "SOA", "SPF", "SRV", "SSHFP", "SVCB", "TLSA",
+                        "TXT", "IN", "CH", "HS"})
+
+
+def _target_local(name: str, allow_ip: bool = True) -> bool:
+    """Cel bez wynoszenia danych: lokalny host albo (gdy allow_ip) adres IP — nazwa w internecie niesie dane w DNS."""
+    import ipaddress
+
+    name = name.strip().rstrip(".")
+    if allow_ip:
+        try:
+            ipaddress.ip_address(name.strip("[]"))
+            return True
+        except ValueError:
+            pass
+    return _host_is_local(name)
+
+
+def _positionals(args: list[str], value_flags: frozenset[str] | set[str]) -> list[str] | None:
+    """Argumenty pozycyjne; None, gdy flaga z wartoscia nie ma wartosci."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in value_flags:
+            if i + 1 >= len(args):
+                return None
+            i += 2
+            continue
+        if not arg.startswith("-"):
+            out.append(arg)
+        i += 1
+    return out
+
+
+_PING_VALUES = frozenset({"-c", "-i", "-I", "-l", "-m", "-M", "-Q", "-s", "-S", "-t", "-T", "-w", "-W", "-F", "-e",
+                          "-N"})
+_TRACE_VALUES = frozenset({"-f", "-g", "-i", "-m", "-N", "-p", "-t", "-l", "-w", "-q", "-s", "-z", "-M", "-O", "-P"})
+
+
+def _hostport(value: str) -> str:
+    """Host z `host:port`, `[v6]:port` albo samego hosta."""
+    if value.startswith("["):
+        return value[: value.find("]") + 1]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _check_egress(tokens: list[str]) -> Classification:
+    """
+    Programy sieciowe (dig, host, nslookup, ping, traceroute, tracepath, getent hosts, openssl s_client) bez pytania
+    tylko do celow lokalnych: nazwa `<dane>.evil.com`, serwer DNS w internecie, `-f plik` (kazda linia pliku to
+    zapytanie) albo polaczenie TLS do obcego hosta wynosza dane z serwera — jak curl do obcego hosta.
+    """
+    program = os.path.basename(tokens[0].lower())
+    args = tokens[1:]
+    if program == "dig":
+        values = {"-b", "-c", "-p", "-t", "-q", "-x"}         # flagi z wartoscia w nastepnym tokenie
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg.startswith("-f") or arg.startswith("-k") or arg.startswith("-y"):
+                return "confirm"                    # plik zapytan / klucz TSIG
+            if arg.startswith("@"):
+                if not _host_is_local(arg[1:]):
+                    return "confirm"
+            elif arg in values:
+                value = args[i + 1] if i + 1 < len(args) else ""
+                if arg == "-q" and not _target_local(value, allow_ip=False):
+                    return "confirm"
+                if arg == "-x" and not _target_local(value):
+                    return "confirm"
+                i += 1
+            elif arg.startswith("-x") and not _target_local(arg[2:]):
+                return "confirm"
+            elif not arg.startswith(("-", "+")) and arg.upper() not in _DNS_WORDS \
+                    and not _target_local(arg, allow_ip=False):
+                return "confirm"
+            i += 1
+        return "safe"
+    if program == "host":
+        positional = _positionals(args, {"-t", "-c", "-W", "-R", "-N", "-m"})
+        if positional is None or not positional or len(positional) > 2:
+            return "confirm"
+        if not _target_local(positional[0]) or any(not _host_is_local(s) for s in positional[1:]):
+            return "confirm"                        # nazwa w internecie albo obcy serwer DNS
+        return "safe"
+    if program == "nslookup":
+        positional = [a for a in args if not a.startswith("-") or a == "-"]
+        # bez nazwy (albo `-`) nslookup czyta polecenia z wejscia — z potoku albo pliku to dowolny serwer i dane
+        if not positional or positional[0] == "-" or not _target_local(positional[0]):
+            return "confirm"
+        if any(not _host_is_local(s) for s in positional[1:2]) or len(positional) > 2:
+            return "confirm"
+        return "safe"
+    if program in ("ping", "ping6", "traceroute", "traceroute6", "tracepath", "tracepath6"):
+        if program.startswith("ping") and any(a == "-p" or (a.startswith("-p") and len(a) > 2) for a in args):
+            return "confirm"                        # -p wzorzec = dane w pakietach
+        positional = _positionals(args, _PING_VALUES if program.startswith("ping") else _TRACE_VALUES)
+        if positional is None or not positional:
+            return "confirm"
+        host, extra = positional[0], positional[1:]
+        if not _target_local(host) or any(not e.isdigit() for e in extra):
+            return "confirm"
+        return "safe"
+    if program == "getent":
+        if args[:1] and args[0].lower() in ("hosts", "ahosts", "ahostsv4", "ahostsv6"):
+            if any(not _target_local(a) for a in args[1:] if a != "--"):
+                return "confirm"
+        return "safe"
+    if program == "openssl" and args[:1] == ["s_client"]:
+        hosts: list[str] = []
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-connect", "-proxy", "-host"):
+                hosts.append(_hostport(args[i + 1] if i + 1 < len(args) else ""))
+                i += 2
+                continue
+            if not arg.startswith("-") and ":" in arg:
+                hosts.append(_hostport(arg))        # openssl 3: `s_client host:port`
+            i += 1
+        if any(not _host_is_local(h) for h in hosts):
+            return "confirm"                        # dane z wejscia ida do obcego hosta
+        return "safe"
+    return "safe"
+
+
+_EGRESS_PROGRAMS = frozenset({"dig", "host", "nslookup", "ping", "ping6", "traceroute", "traceroute6", "tracepath",
+                              "tracepath6", "getent", "openssl"})
+# Programy, ktore wysylaja to, co dostana na wejsciu — `prog < plik` / `prog <<< tekst` wynosi dane
+_NETWORK_PROGRAMS = _EGRESS_PROGRAMS | {"curl", "git", "kubectl", "helm"}
+
+# Flagi, ktore wskazuja programowi plik konfiguracji albo program do uruchomienia
+_APT_EXEC = ("-o", "--option", "-c", "--config-file")
+_RPM_EXEC = frozenset({"--pipe", "--dbpath", "--root", "-r", "-p", "--package", "--rcfile", "--macros", "--define",
+                       "-D", "--eval", "-E", "--load", "--predefine"})
+# kubeconfig z sekcja `exec:` uruchamia program; --server/--token kieruja token klastra gdzie indziej
+_KUBE_EXEC = frozenset({"--kubeconfig", "--server", "-s", "--token", "--as", "--as-group", "--as-uid", "--username",
+                        "--password", "--certificate-authority", "--client-certificate", "--client-key",
+                        "--insecure-skip-tls-verify", "--tls-server-name"})
+_HELM_EXEC = frozenset({"--kubeconfig", "--kube-apiserver", "--kube-token", "--kube-as-user", "--kube-as-group",
+                        "--kube-ca-file", "--kube-insecure-skip-tls-verify", "--kube-tls-server-name",
+                        "--registry-config", "--repository-config", "--repository-cache", "--plugins"})
+# Litery opcji ps w stylu BSD — `e` dopisuje srodowisko procesow (sekrety innych uslug przy pid: host)
+_PS_BSD = re.compile(r"^[acefhjlLmnrsStTuvwxX]+$")
+# jq: `env` i `$ENV` wypisuja srodowisko Pipe (AGENT_TOKEN, klucze z .env)
+_JQ_ENV = re.compile(r"(?<![.\w$\"])env\b|\$ENV\b|\$__prog_args")
+
+
 def _check_arguments(tokens: list[str]) -> Classification:
     """Dodatkowe reguly dla odczytow, ktore maja flagi zmieniajace stan."""
     low = [t.lower() for t in tokens]
@@ -571,8 +909,32 @@ def _check_arguments(tokens: list[str]) -> Classification:
     # kubectl get secret ... -o yaml/json (takze -o=yaml) — tresc sekretu poszlaby do LLM.
     if program == "kubectl" and _kubectl_mentions_secret(tokens) and _kubectl_dumps_secret(tokens):
         return "confirm"
-    if program == "openssl" and any(t in ("-out", "-keyout") for t in low):
+    if program == "kubectl" and any(t.split("=", 1)[0] in _KUBE_EXEC for t in tokens[1:]):
         return "confirm"
+    if program == "helm":
+        if any(t.split("=", 1)[0] in _HELM_EXEC for t in tokens[1:]):
+            return "confirm"
+        # chart spod adresu (https://, oci://) — zapytanie do obcego hosta niesie dane w adresie
+        if any("://" in t and (not _url_host(t) or not _host_is_local(_url_host(t) or "")) for t in tokens[2:]
+               if not t.startswith("-")):
+            return "confirm"
+    if program in ("apt", "apt-cache") and any(
+            t in _APT_EXEC or t.startswith(("--option=", "--config-file="))
+            or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in "oc")) for t in tokens[1:]):
+        return "confirm"                            # -o Dir::Bin::dpkg=program, -c plik konfiguracji
+    if program == "rpm" and any(t.split("=", 1)[0] in _RPM_EXEC for t in tokens[1:]):
+        return "confirm"                            # --pipe uruchamia komende, --eval/--define makra %(...)
+    if program == "ip":
+        return _check_ip(tokens)
+    if program in _EGRESS_PROGRAMS and _check_egress(tokens) != "safe":
+        return "confirm"
+    if program == "openssl" and any(t in ("-out", "-keyout", "-sess_out", "-msgfile", "-keylogfile", "-writerand")
+                                          for t in low):
+        return "confirm"
+    if program == "jq" and any(_JQ_ENV.search(t) for t in tokens[1:] if not t.startswith("-")):
+        return "confirm"                            # srodowisko procesu Pipe (AGENT_TOKEN, klucze z .env)
+    if program == "ps" and any(_PS_BSD.match(t) and "e" in t for t in tokens[1:]):
+        return "confirm"                            # `ps e`/`auxe`: srodowisko procesow hosta
     if program == "sed":
         return _check_sed(tokens)
     if program in ("awk", "gawk", "mawk"):
@@ -607,7 +969,44 @@ def is_sensitive(text: str) -> bool:
     if tokens is None:
         return True                                 # nie umiemy rozebrac — nie ufamy
     normalized = " ".join(tokens)
-    return normalized != text and any(pattern.search(normalized) for pattern in _compiled_sensitive)
+    if normalized != text and any(pattern.search(normalized) for pattern in _compiled_sensitive):
+        return True
+    # `/proc/1/./environ`, `/etc//shadow`, `/proc/1/../1/environ` — ten sam plik po normalizacji sciezki
+    paths = " ".join(_normpath(t) for t in tokens)
+    if paths != normalized and any(pattern.search(paths) for pattern in _compiled_sensitive):
+        return True
+    return any(_glob_hits_secret(t) for t in tokens)
+
+
+def _normpath(token: str) -> str:
+    """Token z znormalizowana sciezka (takze po `=` w opcji); bez zmian, gdy nie ma czego normalizowac."""
+    name, sep, value = token.rpartition("=") if "=" in token and not token.startswith("/") else ("", "", token)
+    if "/" not in value or not re.search(r"//|/\.\.?(/|$)", value):
+        return token
+    return f"{name}{sep}{posixpath.normpath(value)}"
+
+
+# Nazwy plikow z sekretami, z ktorymi porownujemy glob z ostatniego czlonu sciezki (`.e*`, `*env*`, `i*`)
+_SECRET_NAMES = (".env", ".env.local", ".env.production", "environ", "shadow", "gshadow", "id_rsa", "id_dsa",
+                 "id_ecdsa", "id_ed25519", "llm_keys.json", "mcp_secrets.json", "tokens.json", ".git-credentials",
+                 ".pgpass", ".netrc", ".my.cnf", "credentials", "privkey.pem", "tls.key", "cert.p12", "cert.pfx",
+                 "config.v2.json", "admin.conf", "k3s.yaml", "node-token")
+
+
+def _glob_hits_secret(token: str) -> bool:
+    """
+    Czy glob w tokenie moze rozwinac sie do pliku z sekretami. Jak bash: `*` nie pasuje do nazwy z kropka na
+    poczatku, chyba ze wzorzec tez sie od niej zaczyna. Sam `*` (bez liter) pomijamy — katalogi z sekretami
+    (/etc, katalogi domowe, /proc/<pid>, dane Pipe) lapia wzorce w SENSITIVE_PATTERNS.
+    """
+    import fnmatch
+
+    value = token.rsplit("=", 1)[-1]
+    base = value.rstrip("/").rsplit("/", 1)[-1]
+    if not any(c in base for c in "*?[") or not re.search(r"[\w.-]", base.replace("*", "").replace("?", "")):
+        return False
+    return any(fnmatch.fnmatchcase(name, base) for name in _SECRET_NAMES
+               if not name.startswith(".") or base.startswith((".", "[.]")))
 
 
 def classify_segment(segment: str) -> Classification:
@@ -627,6 +1026,8 @@ def classify_segment(segment: str) -> Classification:
     tokens = [t for t in tokens if not _HARMLESS_REDIRECT.match(t) and t not in ("2>&1", "1>&2")]
     if not tokens:
         return "confirm"
+    if os.path.basename(tokens[0].lower()) in _NETWORK_PROGRAMS and _input_redirect(segment):
+        return "confirm"                            # `nslookup - x < plik`, `openssl s_client ... <<< dane`
     return "safe" if _is_safe_segment(tokens) else "confirm"
 
 
