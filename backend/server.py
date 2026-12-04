@@ -2,7 +2,7 @@
 Server — backend VPS Agent.
 
 Nasłuchuje równocześnie na:
-  1. Unix socket (/tmp/vps-agent.sock) — dla klientów na tym samym serwerze (Telegram bot)
+  1. Unix socket (/run/pipe/vps-agent.sock) — dla klientów na tym samym serwerze (Telegram bot)
   2. TCP localhost:7379              — dla SSH tunnel z laptopa (CLI)
 
 TCP port jest bindowany TYLKO na 127.0.0.1 — nie jest dostępny z zewnątrz.

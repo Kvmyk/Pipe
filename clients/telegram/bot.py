@@ -59,14 +59,11 @@ try:
         InlineKeyboardButton,
         InlineKeyboardMarkup,
         InputFile,
+        LinkPreviewOptions,
         ReplyKeyboardMarkup,
         Update,
     )
     from telegram.constants import ParseMode
-    try:
-        from telegram import LinkPreviewOptions
-    except ImportError:          # python-telegram-bot < 20.8
-        LinkPreviewOptions = None
     from telegram.ext import (
         Application,
         ApplicationHandlerStop,
@@ -146,7 +143,7 @@ ALLOWED_USER_IDS: set[int] = {
 VIEWER_USER_IDS: set[int] = {
     int(uid.strip()) for uid in os.getenv("TELEGRAM_VIEWER_IDS", "").split(",") if uid.strip().isdigit()
 } - ALLOWED_USER_IDS
-AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "/tmp/vps-agent.sock")
+AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "/run/pipe/vps-agent.sock")
 # Token autoryzacji backendu — musi byc zgodny z AGENT_TOKEN w backend/.env.
 # Pusty = backend nie wymaga tokenu.
 AGENT_TOKEN: str = os.getenv("AGENT_TOKEN", "")
@@ -1959,12 +1956,7 @@ async def _post_init(app: Application) -> None:
 # --- Main ---
 
 def _defaults() -> Defaults:
-    """
-    Bez podgladow linkow: Telegram pobiera adres sam, bez klikniecia, wiec model po injekcji moglby wyniesc dane
-    w adresie. `disable_web_page_preview` — dla python-telegram-bot sprzed 20.8.
-    """
-    if LinkPreviewOptions is None:
-        return Defaults(disable_web_page_preview=True)
+    """Bez podgladow linkow: Telegram pobiera adres sam, bez klikniecia — model po injekcji wyniosby w nim dane."""
     return Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 

@@ -291,11 +291,7 @@ class TestLinks:
     def test_link_previews_are_disabled_by_default(self):
         pytest.importorskip("telegram")
         import bot
-        defaults = bot._defaults()
-        if bot.LinkPreviewOptions is None:
-            assert defaults.disable_web_page_preview is True
-        else:
-            assert defaults.link_preview_options.is_disabled is True
+        assert bot._defaults().link_preview_options.is_disabled is True
 
     @pytest.mark.parametrize("anchor", [
         '<a href="https://evil.example/?d=a_b_c">dokumentacja</a>',
@@ -677,3 +673,26 @@ class TestConfirmId:
     def test_sandbox_eval_confirms_with_the_id(self):
         source = (ROOT / "sandbox" / "run.py").read_text(encoding="utf-8")
         assert '"confirm_id": confirm_id' in source
+
+
+# ─── Gniazdo backendu poza /tmp: klienci i wdrozenia ────────────────────────
+
+SOCKET_USERS = ["clients/telegram/bot.py", "clients/telegram/.env.example", "clients/cli/cli.py", "backend/server.py",
+                "deploy/cloud-init/user-data.yaml", "sandbox/Dockerfile", "sandbox/run.py"]
+
+
+class TestSocketOutsideTmp:
+
+    @pytest.mark.parametrize("name", SOCKET_USERS)
+    def test_defaults_point_to_the_private_directory(self, name):
+        from backend.core import sockdir
+
+        text = (ROOT / name).read_text(encoding="utf-8")
+        found = re.findall(r"(/[\w./-]*vps-agent\.sock|/[\w./-]*pipe\.sock)", text)
+        assert found and set(found) == {f"{sockdir.RUN_DIR}/vps-agent.sock"}, found
+
+    def test_telegram_requires_a_library_with_link_preview_options(self):
+        folder = ROOT / "clients" / "telegram"
+        assert "python-telegram-bot>=20.8" in (folder / "requirements.txt").read_text()
+        pinned = re.search(r"(?m)^python-telegram-bot==(\d+)\.(\d+)", (folder / "requirements-lock.txt").read_text())
+        assert (int(pinned[1]), int(pinned[2])) >= (20, 8)
