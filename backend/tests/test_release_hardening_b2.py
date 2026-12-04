@@ -478,3 +478,70 @@ class TestUnknownHostKeyNeedsApproval:
         assert json.loads(payload.decode().strip().splitlines()[-1]) == {
             "done": True, "ok": False, "error": "nieznany serwer", "fingerprint": "SHA256:abc"}
         assert seen["setup"].requests[0]["fingerprint"] == "SHA256:old"
+
+
+# ─── Punkt 7: tekst z backendu nie steruje terminalem ───────────────────────
+
+OSC52 = "\x1b]52;c;ZXZpbA==\x07"
+NASTY = f"alert {OSC52}\x1b[2J\x9b2J\rnadpisane ‮abc &#x1b;]52;c;ZXZpbA==&#x07;"
+
+
+def _exchange(frames: list) -> list[dict]:
+    """Prawdziwy klient CLI przeciw atrapie backendu na TCP."""
+    pytest.importorskip("rich")
+    import asyncio
+
+    import cli
+
+    async def scenario():
+        async def handle(reader, writer):
+            await reader.readline()
+            for frame in frames + [{"response": "", "status": "ok", "done": True}]:
+                writer.write((json.dumps(frame) + "\n").encode())
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        client = cli.RemoteClient("s", "127.0.0.1", server.sockets[0].getsockname()[1])
+        try:
+            return await client.send_command("feed")
+        finally:
+            await client.disconnect()
+            server.close()
+    return asyncio.run(scenario())
+
+
+class TestTerminalSafety:
+
+    def test_every_received_string_is_cleaned(self, monkeypatch, tmp_path):
+        pytest.importorskip("rich")
+        import base64
+
+        import cli
+        from rich.console import Console
+
+        buf = io.StringIO()
+        monkeypatch.setattr(cli, "console", Console(file=buf, width=200, color_system=None, theme=cli.PIPE_THEME))
+        monkeypatch.setattr(cli, "DIAGRAMS_DIR", tmp_path)
+        payload = base64.b64encode(b"png").decode()
+        responses = _exchange([
+            {"response": "", "status": "ok", "event": {"type": "progress", "text": NASTY}},
+            {"response": "", "status": "ok", "attachment": {"name": "m.png", "caption": NASTY, "text": NASTY, "data": payload}},
+            {"response": NASTY, "status": "ok", "data": {"items": [{"title": NASTY, "text": NASTY, "unread": True}]}},
+        ])
+        answer = next(r for r in responses if r.get("data"))
+        item = answer["data"]["items"][0]
+        cli._feed_item(1, item)
+        cli._print_response(answer["response"], "ok")
+        output = buf.getvalue()
+        assert "alert" in output and "\\x1b]52" in output
+        for char in ("\x1b", "\x07", "\x9b", "\r", "‮"):
+            assert char not in output and char not in item["title"] + item["text"]
+        assert [p.read_bytes() for p in tmp_path.iterdir()] == [b"png"]
+
+    def test_ordinary_text_stays(self):
+        pytest.importorskip("rich")
+        import cli
+        text = "zażółć\tgęślą\nrodzina 👨‍👩‍👧"
+        assert cli.clean({"a": [text, 1, None]}) == {"a": [text, 1, None]}
+        assert cli.clean("linia\r\ndruga") == "linia\ndruga"

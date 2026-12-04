@@ -430,7 +430,7 @@ class RemoteClient:
             if not raw:
                 raise EOFError("backend closed the connection")
             try:
-                response = json.loads(raw.decode("utf-8", errors="replace"))
+                response = _clean_frame(json.loads(raw.decode("utf-8", errors="replace")))
             except json.JSONDecodeError:
                 continue
             if response.get("attachment"):
@@ -521,6 +521,34 @@ _HIDDEN_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u20
 def visible(text: str) -> str:
     """Zamienia niewidoczne/sterujace znaki na zapis \\xNN (\\n i \\t zostaja)."""
     return _HIDDEN_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+# W zwyklym tekscie znaki zerowej szerokosci zostaja (laczniki w emoji, pismo arabskie) — znika to, co steruje
+# terminalem (ESC, OSC 52 = zapis do schowka, CR) albo przestawia kierunek pisma.
+_TERMINAL_CHARS = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u202a-\\u202e\\u2066-\\u2069]")
+
+
+def clean(value, *, strict: bool = False):
+    """Wszystkie napisy w odpowiedzi backendu (odpowiedzi modelu, alerty z webhookow, dane) bezpieczne dla terminala."""
+    if isinstance(value, str):
+        if strict:
+            return visible(value)
+        return _TERMINAL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", value.replace("\r\n", "\n"))
+    if isinstance(value, list):
+        return [clean(item, strict=strict) for item in value]
+    if isinstance(value, dict):
+        return {clean(key, strict=strict): clean(item, strict=strict) for key, item in value.items()}
+    return value
+
+
+def _clean_frame(frame: dict) -> dict:
+    """Ramka protokolu przed jakimkolwiek wypisaniem; w potwierdzeniu nic niewidocznego, base64 zalacznika bez zmian."""
+    attachment = frame.get("attachment")
+    cleaned = clean({k: v for k, v in frame.items() if k != "attachment"}, strict=frame.get("status") == "confirm")
+    if isinstance(attachment, dict):
+        cleaned["attachment"] = {**clean({k: v for k, v in attachment.items() if k != "data"}),
+                                 "data": attachment.get("data", "")}
+    return cleaned
 
 
 # ─── Wyświetlanie ─────────────────────────────────────────────────────────────
