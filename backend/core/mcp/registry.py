@@ -84,8 +84,7 @@ def load_config() -> dict[str, dict[str, Any]]:
 
 def _save(servers: dict[str, dict[str, Any]]) -> None:
     path = config_path()
-    memory._write_atomic(path, json.dumps({"servers": servers}, ensure_ascii=False, indent=2) + "\n")
-    os.chmod(path, 0o600)
+    memory._write_atomic(path, json.dumps({"servers": servers}, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
 
 def _values(kind: str, values: Any) -> dict[str, str]:
@@ -289,16 +288,14 @@ def set_secret(name: str, value: str) -> None:
         raise McpConfigError(tr("Wartosc sekretu: jedna linia, do 4096 znakow.", "Secret value: one line, up to 4096 characters."))
     stored = _stored_secrets()
     stored[name] = value
-    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n")
-    os.chmod(secrets_path(), 0o600)
+    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n", mode=0o600)
 
 
 def forget_secret(name: str) -> bool:
     stored = _stored_secrets()
     if stored.pop((name or "").strip().upper(), None) is None:
         return False
-    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n")
-    os.chmod(secrets_path(), 0o600)
+    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n", mode=0o600)
     return True
 
 

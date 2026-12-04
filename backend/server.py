@@ -1521,6 +1521,7 @@ async def main() -> None:
 
     # Skille wbudowane (backend/skills_builtin) — nowe i zaktualizowane, bez nadpisywania zmian uzytkownika
     try:
+        memory.secure_data_dir()           # DATA_DIR 0700: sesje, dziennik, audit log, klucze
         seeded = memory.seed_builtin_skills()
         if seeded:
             print(tr("[VPS Agent] Skille wbudowane: ", "[VPS Agent] Built-in skills: ") + ", ".join(seeded), flush=True)

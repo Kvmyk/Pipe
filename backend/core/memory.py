@@ -60,38 +60,102 @@ def skills_dir() -> Path:
     return data_dir() / "skills"
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str, mode: int | None = None) -> None:
+    """
+    Zapis przez plik tymczasowy i rename. `mode` (np. 0o600 dla kluczy) — plik tymczasowy powstaje od razu z tymi
+    prawami, wiec sekret nigdy nie lezy na dysku czytelny dla innych (chmod po rename zostawial okno).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    if mode is None:
+        tmp.write_text(text, encoding="utf-8")
+    else:
+        try:
+            tmp.unlink()                     # stary plik tymczasowy moglby miec szersze prawa
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, mode)                  # umask moglaby zawezic, nigdy poszerzyc — chmod dla pewnosci
     tmp.replace(path)
+
+
+def secure_data_dir() -> None:
+    """DATA_DIR tylko dla wlasciciela (0700): sesje, dziennik, audit log i klucze. Wolane przy starcie serwera."""
+    path = data_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 
 # ─── Sekrety ────────────────────────────────────────────────────────────────
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "klucz prywatny"),
+# Slowa kluczowe nazw zmiennych z sekretem (DB_PASSWORD, client_secret, spring.datasource.password...).
+_KEYWORDS = (r"password|passwd|haslo|hasło|secret|token|api[_-]?key|credentials?|private[_-]?key|access[_-]?key"
+             r"|auth[_-]?key")
+# Nazwa zmiennej: slowo kluczowe w srodku identyfikatora albo samo `pass` / `pwd` jako jego czlon (DB_PASS,
+# MYSQL_PWD) — `bypass` czy `compass` to nie sekret.
+# Dlugosci ograniczone — dlugie ciagi bez spacji (base64, logi) nie powoduja kwadratowego cofania wyrazenia.
+_KEY_NAME = (rf"(?<![a-z0-9_.-])(?:[a-z0-9_.-]{{0,64}}(?:{_KEYWORDS})[a-z0-9_.-]{{0,64}}"
+             r"|(?:[a-z0-9]{1,32}[_.-]){0,8}(?:pass|pwd)(?:[_.-][a-z0-9]{1,32}){0,8}(?![a-z0-9]))")
+# Separator: `=`, `:`, `=>` (PHP), z opcjonalnym cudzyslowem zamykajacym klucz (JSON, YAML, PHP).
+_KEY_SEP = r"""['"]?\s*(?:=>|[:=])\s*"""
+
+# Sekrety rozpoznawane po samym ksztalcie (prefiksy dostawcow). Uzywane przez find_secret i redact_secrets.
+_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "klucz AWS"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), "klucz API (sk-...)"),
+    (re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), "klucz API (sk-...)"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"), "token GitHub"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), "token GitHub"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), "token GitLab"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{30,}"), "token Hugging Face"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), "token npm"),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "token Slack"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "klucz Google API"),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}"), "klucz Google API"),
+    (re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}"), "klucz Google API"),
+    (re.compile(r"(?<![A-Za-z0-9/])1//0[A-Za-z0-9_-]{20,}"), "klucz Google API"),
     (re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"), "token bota Telegram"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "token JWT"),
     # Hash hasla z /etc/shadow: $id$[params$]salt$hash (id: 1,2a,5,6,y,gy...)
     (re.compile(r"\$(?:1|2[aby]?|5|6|y|gy|7)\$[./A-Za-z0-9$]{12,}"), "hash hasla (shadow)"),
-    # haslo=..., DB_PASSWORD=..., API_TOKEN: ... — slowo kluczowe moze byc czescia
+)
+
+# Sekrety w znanych skladniach — grupa 1 zostaje (model widzi, ze zmienna/naglowek istnieje), reszta znika.
+_STRUCTURED_SECRETS: tuple[re.Pattern[str], ...] = (
+    # Authorization: Bearer <token> / Basic <base64>
+    re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    # PHP: define('DB_PASSWORD', 'wartosc'); wp-config: AUTH_KEY, SECURE_AUTH_SALT...
+    re.compile(r"""(?i)(\bdefine\s*\(\s*(['"])[^'"]*(?:password|pass|pwd|secret|key|token|salt)[^'"]*\2\s*,\s*)"""
+               r"""(['"])[^'"\n]{8,}\3"""),
+    # XML: <password>wartosc</password>
+    re.compile(rf"(?i)(<([a-z0-9_:.-]*(?:{_KEYWORDS})[a-z0-9_:.-]*)>)[^<\n]{{8,}}(?=</\2>)"),
+    # redis.conf: requirepass / masterauth <haslo>
+    re.compile(r"(?im)(^\s*(?:requirepass|masterauth)\s+)\S{8,}"),
+    # Zmienne MCP_* (backend/.env, DATA_DIR/mcp_secrets.json) sa z definicji sekretami dodatkow
+    re.compile(r"""((?<![A-Za-z0-9_${])['"]?MCP_[A-Z0-9_]{1,60}['"]?\s*[:=]\s*)['"]?[^\s'"\x00]{8,}['"]?"""),
+)
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "klucz prywatny"),
+    *_TOKEN_PATTERNS,
+    *((pattern, "sekret") for pattern in _STRUCTURED_SECRETS),
+    # haslo=..., DB_PASSWORD=..., API_TOKEN: ..., "password": "..." — slowo kluczowe moze byc czescia
     # identyfikatora (w DB_PASSWORD przed 'P' stoi '_', wiec \b by nie zadzialalo).
     # Pomija zastepniki typu <ustaw>, $ZMIENNA, **** i krotkie wartosci.
-    (re.compile(r"(?i)(?<![a-z0-9])[a-z0-9_]*(password|passwd|haslo|hasło|secret|token|api[_-]?key)[a-z0-9_]*"
-                r"\s*[:=]\s*(?![<$*])\S{8,}"),
+    (re.compile(rf"(?i){_KEY_NAME}{_KEY_SEP}(?!['\"]?[<$*\[])['\"]?[^\s'\"\x00]{{8,}}"),
      "haslo lub sekret w postaci klucz=wartosc"),
 )
 
 
 _LABELS_EN = {
     "klucz prywatny": "private key", "klucz AWS": "AWS key", "klucz API (sk-...)": "API key (sk-...)",
-    "token GitHub": "GitHub token", "token Slack": "Slack token", "klucz Google API": "Google API key",
+    "token GitHub": "GitHub token", "token GitLab": "GitLab token", "token Hugging Face": "Hugging Face token",
+    "token npm": "npm token", "token Slack": "Slack token", "klucz Google API": "Google API key",
     "token bota Telegram": "Telegram bot token", "token JWT": "JWT", "hash hasla (shadow)": "password hash (shadow)",
     "haslo lub sekret w postaci klucz=wartosc": "password or secret as key=value",
     "sekret": "secret", "haslo w URL": "password in URL",
@@ -127,14 +191,16 @@ def _reject_secrets(text: str) -> None:
 REDACTION_MARK = "[ZREDAGOWANO"
 # \x00 w klasie wykluczen — zeby dopasowanie nie przeszlo przez cale /proc/<pid>/environ (pola NUL).
 _KV_SECRET = re.compile(
-    r"(?i)((?<![a-z0-9])[a-z0-9_]*(?:password|passwd|haslo|hasło|secret|token|api[_-]?key)[a-z0-9_]*"
-    r"\s*[:=]\s*)(?![<$*\[])(['\"]?)([^\s'\"\x00]{8,})\2"
+    rf"(?i)({_KEY_NAME}{_KEY_SEP})(?!['\"]?[<$*\[])(['\"]?)([^\s'\"\x00]{{8,}})\2"
 )
 _PRIVATE_KEY_BLOCK = re.compile(
     r"-----BEGIN ([A-Z ]*)PRIVATE KEY-----.*?(?:-----END \1PRIVATE KEY-----|\Z)", re.DOTALL
 )
 # Dane logowania w URL: scheme://user:haslo@host -> zostaje scheme://user:[...]@host
-_URL_CREDENTIALS = re.compile(r"([a-z][a-z0-9+.-]*://[^\s:/@]*):([^\s:/@]{3,})@", re.IGNORECASE)
+# Schemat i dlugosci ograniczone: bez tego dlugi ciag liter (np. base64 w wyniku narzedzia) cofal wyrazenie
+# kwadratowo — sekundy CPU w petli zdarzen przy kazdym wyniku.
+_URL_CREDENTIALS = re.compile(r"(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://[^\s:/@]{0,256}):([^\s:/@]{3,256})@",
+                              re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> tuple[str, int]:
@@ -152,16 +218,17 @@ def redact_secrets(text: str) -> tuple[str, int]:
             return f"{REDACTION_MARK}: {secret_label(label)}]"
         return _sub
 
-    text = _PRIVATE_KEY_BLOCK.sub(mark("klucz prywatny"), text)
-    for pattern, label in _SECRET_PATTERNS[1:-1]:  # bez naglowka klucza i klucz=wartosc
-        text = pattern.sub(mark(label), text)
-
-    def _kv(match: re.Match[str]) -> str:
+    def keep_head(match: re.Match[str]) -> str:
         nonlocal count
         count += 1
         return f"{match.group(1)}{REDACTION_MARK}: {secret_label('sekret')}]"
 
-    text = _KV_SECRET.sub(_kv, text)
+    text = _PRIVATE_KEY_BLOCK.sub(mark("klucz prywatny"), text)
+    for pattern, label in _TOKEN_PATTERNS:
+        text = pattern.sub(mark(label), text)
+    for pattern in _STRUCTURED_SECRETS:
+        text = pattern.sub(keep_head, text)
+    text = _KV_SECRET.sub(keep_head, text)
 
     def _url(match: re.Match[str]) -> str:
         nonlocal count
