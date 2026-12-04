@@ -317,7 +317,7 @@ class TestHandlers:
     def test_create_and_exec_without_asking(self, host, monkeypatch):
         executed = []
 
-        async def fake_exec(cfg, project, command, *, image="", timeout=None):
+        async def fake_exec(cfg, project, command, *, image="", timeout=None, network=False):
             executed.append((project.name, command, image))
             return "42", 0
 
@@ -334,7 +334,7 @@ class TestHandlers:
         assert "EXIT CODE: 0" in tool_results[-1]
 
     def test_exec_after_reading_a_readme_asks_first(self, host, monkeypatch):
-        async def fake_exec(cfg, project, command, *, image="", timeout=None):
+        async def fake_exec(cfg, project, command, *, image="", timeout=None, network=False):
             raise AssertionError("nie moze sie wykonac bez zgody")
 
         monkeypatch.setattr(projects, "sandbox_exec", fake_exec)

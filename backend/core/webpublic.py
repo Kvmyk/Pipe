@@ -54,14 +54,17 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from backend.core import memory, runtime, webaccess
+from backend.core import memory, runtime, sockdir, webaccess
 from backend.core.i18n import tr
 
 CONTAINER = "pipe-web"
 VOLUME = "pipe-web-caddy"
 CADDY_IMAGE = "caddy:2.11-alpine"
 LABEL = "pipe.web"
-SOCKET_DIR = "/tmp/pipe-web"
+# Katalog gniazda mostu dla Caddy (montowany do kontenera pipe-web). Nie we wspolnym /tmp hosta: lokalny uzytkownik
+# mogl zalozyc /tmp/pipe-web przed Pipe i jako wlasciciel podmienic gniazdo (core/sockdir.py). W trybie docker
+# /run/pipe jest zamontowany pod ta sama sciezka (docker-compose.yml), wiec sciezka kontenera = sciezka hosta.
+SOCKET_DIR = f"{sockdir.default_dir()}/web"
 SOCKET_NAME = "web.sock"
 TUNNEL_IMAGE = "cloudflare/cloudflared:2026.10.4"
 PATCH_LABEL = "pipe.patch.base"     # to samo co vulns.PATCH_LABEL: obraz z warstwa poprawek Pipe
@@ -186,14 +189,37 @@ def caddyfile(host: str, port: int, *, internal: bool = False) -> str:
     )
 
 
-def mikrus_caddyfile(host: str, listen: int) -> str:
+def trusted_proxies(raw: str | None = None) -> list[str]:
+    """
+    Sieci proxy, ktorych naglowki X-Forwarded-For / X-Real-IP sa wiarygodne (`WEB_TRUSTED_PROXIES`, CIDR po przecinku).
+    Domyslnie zadne: port Caddy na IPv6 jest osiagalny z internetu bez proxy mikr.us, a podrobiony naglowek dawal
+    kazdej probie nowy "adres" i omijal limit prob parowania.
+    """
+    found = []
+    for item in (os.environ.get("WEB_TRUSTED_PROXIES", "") if raw is None else raw).replace(" ", ",").split(","):
+        if not item.strip():
+            continue
+        try:
+            network = ipaddress.ip_network(item.strip(), strict=False)
+        except ValueError:
+            continue
+        if network.prefixlen == 0:
+            continue                                  # 0.0.0.0/0 i ::/0 to "ufaj wszystkim" — nie
+        found.append(str(network))
+    return found
+
+
+def mikrus_caddyfile(host: str, listen: int, trusted: list[str] | None = None) -> str:
     """mikr.us: zwykle HTTP tylko na IPv6 — HTTPS konczy proxy mikr.us. Host ustawiany na publiczny adres (most go
-    sprawdza), adres klienta z naglowka proxy (tylko do pokazania i limitu prob)."""
+    sprawdza). Adres klienta z naglowka proxy tylko od zaufanych sieci (`trusted_proxies()`), inaczej adres polaczenia
+    (do pokazania i limitu prob)."""
+    trusted = trusted_proxies() if trusted is None else trusted
+    servers = (f"\tservers {{\n\t\ttrusted_proxies static {' '.join(trusted)}\n"
+               "\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n\t}\n") if trusted else ""
     from clients.webui.server import MAX_BODY
 
     return (
-        "{\n\tadmin off\n\tauto_https off\n\tservers {\n\t\ttrusted_proxies static 0.0.0.0/0 ::/0\n"
-        "\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n\t}\n}\n"
+        "{\n\tadmin off\n\tauto_https off\n" + servers + "}\n"
         f"http://:{listen} {{\n\tbind tcp6/[::]\n"
         f"\trequest_body {{\n\t\tmax_size {MAX_BODY}\n\t}}\n"
         f"\treverse_proxy unix//run/pipe-web/{SOCKET_NAME} {{\n"
@@ -552,11 +578,11 @@ async def start_bridge(state: State, backend_socket: str, publish: Callable[[dic
     from clients.webui.server import HTTP_READ_LIMIT, WebBridge
 
     await stop_bridge()
-    os.makedirs(SOCKET_DIR, mode=0o700, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o700)
+    parent = os.path.dirname(os.path.abspath(SOCKET_DIR))
+    if not sockdir._shared_sticky(parent):
+        sockdir.ensure_private_dir(parent)          # /run/pipe: tez wlasciciel = Pipe, bez dowiazan
     path = socket_path()
-    if os.path.exists(path):
-        os.unlink(path)
+    sockdir.prepare_socket(path)                    # SOCKET_DIR 0700 wlasciciela, stare gniazdo usuniete
     _state = state
     _bridge = WebBridge("unix:" + backend_socket, 0, "", lang=lang(), server_label=state.host,
                         public=_Access(state, publish))

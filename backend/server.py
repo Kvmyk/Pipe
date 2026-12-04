@@ -1566,9 +1566,8 @@ async def main() -> None:
     tcp_port = settings.TCP_PORT
 
     # ─── Unix socket ───────────────────────────────────────────────────────
-    socket_file = Path(socket_path)
-    if socket_file.exists():
-        socket_file.unlink()
+    from backend.core import sockdir
+    sockdir.prepare_socket(socket_path)    # katalog 0700 wlasciciela, bez dowiazan (nie wspolny /tmp hosta)
 
     unix_server = await asyncio.start_unix_server(
         handle_client,
@@ -1613,6 +1612,7 @@ async def main() -> None:
 
     # Skille wbudowane (backend/skills_builtin) — nowe i zaktualizowane, bez nadpisywania zmian uzytkownika
     try:
+        memory.secure_data_dir()           # DATA_DIR 0700: sesje, dziennik, audit log, klucze
         seeded = memory.seed_builtin_skills()
         if seeded:
             print(tr("[VPS Agent] Skille wbudowane: ", "[VPS Agent] Built-in skills: ") + ", ".join(seeded), flush=True)

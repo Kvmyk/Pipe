@@ -24,7 +24,7 @@ services:
     volumes: !override
       - ./.env:/app/.env:ro
       - ./data:/app/data
-      - /tmp:/tmp
+      - /run/pipe:/run/pipe
       - /:/hostfs:ro
       - /etc/localtime:/etc/localtime:ro
       - /proc:/hostproc:ro

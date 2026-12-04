@@ -84,8 +84,7 @@ def load_config() -> dict[str, dict[str, Any]]:
 
 def _save(servers: dict[str, dict[str, Any]]) -> None:
     path = config_path()
-    memory._write_atomic(path, json.dumps({"servers": servers}, ensure_ascii=False, indent=2) + "\n")
-    os.chmod(path, 0o600)
+    memory._write_atomic(path, json.dumps({"servers": servers}, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
 
 def _values(kind: str, values: Any) -> dict[str, str]:
@@ -230,20 +229,49 @@ def parse_line(text: str) -> tuple[str, dict[str, Any]]:
     return name, {"command": rest[0], "args": rest[1:], "env": env}
 
 
+SHOWN_LITERAL = 24
+
+
+def shown_value(value: str) -> str:
+    """
+    Wartosc naglowka/zmiennej do potwierdzenia: kazde odwolanie ${MCP_*} widoczne (wiadomo, KTORY zapisany sekret
+    i DOKAD wyjdzie), krotki tekst wprost (`Bearer `), dluzszy tekst tylko jako dlugosc — nie wklejamy go w czat.
+    """
+    parts, last = [], 0
+    for match in _REF.finditer(value):
+        parts += [value[last:match.start()], match.group(0)]
+        last = match.end()
+    parts.append(value[last:])
+    return "".join(part if _REF.fullmatch(part) or len(part) <= SHOWN_LITERAL
+                   else tr(f"<{len(part)} znakow>", f"<{len(part)} characters>") for part in parts)
+
+
 def describe_server(name: str, cfg: dict[str, Any]) -> str:
-    """Opis do potwierdzenia i listy: co dokladnie Pipe uruchomi, zmienne tylko z nazwy albo odwolania."""
+    """Opis do potwierdzenia i listy: co dokladnie Pipe uruchomi i z jakimi wartosciami (odwolania do sekretow jawnie)."""
     if "url" in cfg:
-        where = f"HTTP {cfg['url']}" + (tr(", naglowki: ", ", headers: ") + ", ".join(cfg["headers"])
-                                       if cfg.get("headers") else "")
+        where = f"HTTP {cfg['url']}" + (tr(", naglowki: ", ", headers: ") + ", ".join(
+            f"{k}: {shown_value(v)}" for k, v in cfg["headers"].items()) if cfg.get("headers") else "")
     else:
         program = [cfg["command"]] if cfg.get("command") else [cfg["image"]]
         where = tr("kontener: ", "container: ") + " ".join(shlex.quote(p) for p in program + cfg.get("args", []))
         if cfg.get("env"):
             where += tr(", zmienne: ", ", variables: ") + ", ".join(
-                f"{k}={v}" if _REF.fullmatch(v) else k for k, v in cfg["env"].items())
-    policy = tr(" (odczyty bez pytania, reszta z potwierdzeniem)", " (reads without asking, the rest with confirmation)") \
+                f"{k}={shown_value(v)}" for k, v in cfg["env"].items())
+    policy = tr(" (odczyty po pierwszej zgodzie bez pytania, reszta z potwierdzeniem)",
+                " (reads without asking after the first approval, the rest with confirmation)") \
         if not cfg.get("askAlways") else tr(" (kazde wywolanie z potwierdzeniem)", " (every call with confirmation)")
     return f"{name}: {where}{policy}"
+
+
+def describe_change(name: str, old: dict[str, Any] | None, new: dict[str, Any]) -> str:
+    """Potwierdzenie dodania: nowy serwer albo jawne zastapienie istniejacego (stara -> nowa konfiguracja)."""
+    if not old:
+        return tr("nowy serwer: ", "new server: ") + describe_server(name, new)
+    if {k: v for k, v in old.items() if k != "approved"} == new:
+        return tr("bez zmian: ", "unchanged: ") + describe_server(name, new)
+    return (tr(f"ZASTAPI istniejacy serwer {name}", f"REPLACES the existing server {name}")
+            + tr("\n  bylo:  ", "\n  was:   ") + describe_server(name, old)
+            + tr("\n  bedzie: ", "\n  now:   ") + describe_server(name, new))
 
 
 def add_server(name: str, cfg: dict[str, Any]) -> bool:
@@ -253,9 +281,17 @@ def add_server(name: str, cfg: dict[str, Any]) -> bool:
     created = key not in servers
     if created and len(servers) >= MAX_SERVERS:
         raise McpConfigError(tr(f"Za duzo serwerow MCP (limit {MAX_SERVERS}).", f"Too many MCP servers (limit {MAX_SERVERS})."))
+    old = servers.get(key) or {}
+    if old.get("approved") and all(old.get(k) == clean.get(k) for k in _IDENTITY) \
+            and old.get("askAlways") == clean.get("askAlways"):
+        clean["approved"] = old["approved"]        # ten sam serwer (np. /mcp wlacz) — zgody na odczyty zostaja
     servers[key] = clean
     _save(servers)
     return created
+
+
+# Co wyznacza, KTO odpowiada na wywolania: inna wartosc = inny serwer, zgody na odczyty przepadaja.
+_IDENTITY = ("command", "image", "args", "url", "headers", "env", "state")
 
 
 def remove_server(name: str) -> bool:
@@ -289,16 +325,14 @@ def set_secret(name: str, value: str) -> None:
         raise McpConfigError(tr("Wartosc sekretu: jedna linia, do 4096 znakow.", "Secret value: one line, up to 4096 characters."))
     stored = _stored_secrets()
     stored[name] = value
-    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n")
-    os.chmod(secrets_path(), 0o600)
+    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n", mode=0o600)
 
 
 def forget_secret(name: str) -> bool:
     stored = _stored_secrets()
     if stored.pop((name or "").strip().upper(), None) is None:
         return False
-    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n")
-    os.chmod(secrets_path(), 0o600)
+    memory._write_atomic(secrets_path(), json.dumps(stored, indent=1) + "\n", mode=0o600)
     return True
 
 
@@ -424,10 +458,55 @@ def read_only(tool: dict[str, Any]) -> bool:
     return (tool.get("annotations") or {}).get("readOnlyHint") is True
 
 
+def tool_fingerprint(tool: dict[str, Any]) -> str:
+    """Odcisk definicji narzedzia (nazwa, opis, schemat, adnotacje) — zmiana po stronie serwera uniewaznia zgode."""
+    import hashlib
+
+    blob = json.dumps({k: tool.get(k) for k in ("name", "description", "inputSchema", "annotations")},
+                      sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+
+def auto_approved(cfg: dict[str, Any], tool: dict[str, Any]) -> bool:
+    """Wzorce `autoApprove` — tylko z katalogu Pipe (backend/addons), nie od modelu ani z cudzych repozytoriow."""
+    return any(fnmatch.fnmatchcase(tool.get("name", ""), pattern) for pattern in cfg.get("autoApprove", []))
+
+
+def changes_data(cfg: dict[str, Any], tool: dict[str, Any]) -> bool:
+    """Narzedzie moze zmieniac dane uslugi: nie jest odczytem wedlug serwera albo serwer ma `askAlways`."""
+    return not auto_approved(cfg, tool) and (cfg.get("askAlways", False) or not read_only(tool))
+
+
+def read_approved(cfg: dict[str, Any], tool: dict[str, Any]) -> bool:
+    return (cfg.get("approved") or {}).get(tool.get("name", "")) == tool_fingerprint(tool)
+
+
 def needs_confirmation(cfg: dict[str, Any], tool: dict[str, Any]) -> bool:
-    if any(fnmatch.fnmatchcase(tool.get("name", ""), pattern) for pattern in cfg.get("autoApprove", [])):
+    """
+    `readOnlyHint` to deklaracja autora serwera, nie gwarancja — sama nie zwalnia z pytania. Odczyt dziala bez pytania
+    dopiero, gdy operator raz zatwierdzil to narzedzie w tej samej definicji (`approve_read()`), albo z wzorcow
+    `autoApprove` dodatku z katalogu.
+    """
+    if auto_approved(cfg, tool):
         return False
-    return cfg.get("askAlways", False) or not read_only(tool)
+    if cfg.get("askAlways", False) or not read_only(tool):
+        return True
+    return not read_approved(cfg, tool)
+
+
+def approve_read(server: str, tool: dict[str, Any]) -> bool:
+    """Zapamietuje zgode operatora na narzedzie-odczyt (po TAK). Zastapienie serwera (add_server) ja kasuje."""
+    if not read_only(tool):
+        return False
+    servers = load_config()
+    cfg = servers.get(server)
+    if cfg is None or cfg.get("askAlways"):
+        return False
+    approved = dict(cfg.get("approved") or {})
+    approved[str(tool.get("name", ""))] = tool_fingerprint(tool)
+    cfg["approved"] = approved
+    _save(servers)
+    return True
 
 
 def _schema(tool: dict[str, Any]) -> dict[str, Any]:

@@ -10,6 +10,8 @@ Format wpisu:
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -35,6 +37,12 @@ def _format_entry(
         result = f"→ {extra}"
     else:
         result = ""
+    # Sekrety w argumentach (takze odrzuconych komend, np. `mysql --password=HASLO`, `curl -H "Authorization: Bearer
+    # ..."`) nie trafiaja do logu — ta sama redakcja co dla wynikow wysylanych do providera.
+    from backend.core.memory import redact_secrets
+
+    command = redact_secrets(command)[0]
+    result = redact_secrets(result)[0] if result else result
     # Escapuj znaki nowej linii/CR — inaczej komenda z '\n' mogłaby sfałszować kolejne wpisy logu.
     command = command.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
     interface = interface.replace("\n", "\\n").replace("\r", "\\r")
@@ -104,7 +112,12 @@ async def _append(entry: str) -> None:
         path = Path(AUDIT_LOG_PATH)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as f:
+            # 0600 od utworzenia: log zawiera komendy i sciezki (na hoscie backend/data — czytelne dla innych
+            # uzytkownikow przy umask 022). Istniejacy plik z szerszymi prawami jest zawezany.
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                if os.name == "posix" and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                    os.fchmod(fd, 0o600)
                 f.write(entry + "\n")
         except Exception as exc:
             # Nie crashuj agenta z powodu błędu logowania
