@@ -11,7 +11,7 @@ do lokalnego portu TCP. Dzięki temu użytkownik nie musi ręcznie konfigurować
 Schemat połączenia:
     Laptop → SSH tunnel → Serwer
       CLI --------------------→ backend/server.py
-      :7379 (local TCP)       /tmp/vps-agent.sock (remote Unix)
+      :7379 (local TCP)       /run/pipe/vps-agent.sock (remote Unix)
 
 Użycie:
     python cli.py --host user@serwer.example.com

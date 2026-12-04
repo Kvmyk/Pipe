@@ -2,6 +2,86 @@
 
 Entries from v0.49.0 on are in English; older ones are in Polish.
 
+## Unreleased
+
+Security hardening before the official release. Six reviews went through the whole code: the command classifier,
+autonomy, the server and its clients, memory and secrets, add-ons and the supply chain. Most of it is invisible, but
+some things now ask where they used to run, and a few setups need a small change.
+
+### Now asks first
+
+- `dig`, `nslookup`, `host`, `ping`, `traceroute`, `getent` and `openssl s_client` to outside names or servers. A
+  DNS query can carry data out, like `curl` to a foreign host. Local addresses and this server's domains still run.
+- `ip` changes (`ip link set`, `ip route add`); `ip` reads run as before.
+- `git` with `--git-dir`, `--work-tree`, `--textconv` or an outside URL, `apt -o`/`-c`, `rpm --pipe`/`--eval`,
+  `kubectl`/`helm` with `--kubeconfig`/`--server`, `docker exec -e`, `curl --url` and `{}` globs.
+- Reading more secret files: `mcp_secrets.json`, `tokens.json`, `.git-credentials`, `.pgpass`, `.netrc`,
+  `.aws/credentials`, `.docker/config.json`, `.kube/config`, the k3s token; also `jq env` and `ps e`.
+- Routine changes that are no longer routine: anything in `/etc` outside web server config (so `/etc/hosts` too),
+  `/run`, `/usr/local`, hidden files in home directories, systemd units given by path or as drop-ins, compose with
+  `-f`, `--project-directory`, `--env-file` or `COMPOSE_FILE`, writes into `.git`, setuid copies, secret files in the
+  workshop.
+- `exec` in the workshop runs without network. A command that needs it (`npm install`, `pip install`) asks every time.
+- Changing one section of SERVER.md asks with a diff, like a full overwrite.
+- An MCP tool that calls itself read-only asks the first time. After your yes Pipe remembers that exact tool
+  definition; a changed definition or a replaced server asks again.
+- Turns started from an alert (*Investigate*, *Fix it*, `/audit fix`, an automatic investigation) pause autonomy and
+  YOLO until your next own message, because they carry text from logs.
+
+### Confirmations
+
+- Every question has its own one-time id, and a yes counts only for the question you saw. Clients from before this
+  release can no longer approve anything: update the CLI and `pipe web` together with the server.
+- Text in a command that looks like the safety-fuse header cannot fake the plan, and MCP approvals are shown word for
+  word.
+- Adding or replacing an MCP server shows every header and variable (`${MCP_*}` references as written, long values as
+  their length) and, when replacing, the old and new definition.
+
+### Sockets moved out of `/tmp`
+
+- The backend socket is now `/run/pipe/vps-agent.sock` and the `/web` socket `/run/pipe/web/web.sock`, in a directory
+  only root can enter. Pipe refuses a socket directory owned by someone else or a symlink. Compose mounts `/run/pipe`
+  instead of `/tmp` and sets the new path for the Telegram bot, so Docker installs need nothing. A bot started outside
+  Docker needs `AGENT_SOCKET=/run/pipe/vps-agent.sock` in `clients/telegram/.env`.
+
+### Tokens and clients
+
+- Without tokens the backend stays open as before, but once a client token has existed, revoking the last one no
+  longer opens it again (`DATA_DIR/tokens.closed`).
+- A viewer cannot pass itself off as another user, sees only its own reminders, and gets no `/web` login requests or
+  MCP approvals.
+- Telegram: the bot answers only in private chats, link previews are off and links show where they lead. Viewers need
+  their own `AGENT_VIEWER_TOKEN`, different from `AGENT_TOKEN`.
+- `pipe web` setup shows the SSH host key fingerprint of a new server and sends the password only after you confirm it.
+- The CLI removes terminal escape sequences from anything the backend sends.
+- Connection limits: 256 at once, 16 before signing in, 15 seconds for the first request. A revoked token loses its
+  event stream within 2 seconds.
+
+### Secrets and data
+
+- Redaction covers quoted JSON/YAML keys, PHP `define`, `Bearer` headers, `DB_PASS`, `MYSQL_PWD`, `MCP_*` values and
+  `github_pat_`, `glpat-`, `sk_live_`, `hf_`, npm and more Google tokens.
+- The audit log redacts secrets in command arguments and is created 0600. `DATA_DIR` is set to 0700 at start, and
+  files with keys are written 0600 from the first byte.
+- `web_fetch` connects to the exact address it checked, so DNS rebinding cannot reach local services, and proxy
+  variables are ignored.
+
+### `/web`
+
+- In mikr.us mode Caddy no longer trusts `X-Forwarded-For` from anyone. `WEB_TRUSTED_PROXIES` lists the proxy
+  networks to trust; empty by default.
+- At most 20 access requests per 10 minutes from all addresses together. Host, Origin and device are checked before
+  the request body is read, a request without a device may send 4 KiB, and a revoked device loses its open page at once.
+
+### Images and updates
+
+- `install-server.sh` and `/update` check the cosign signature of the official images and run the verified digest. A
+  bad signature stops them. `PIPE_SKIP_IMAGE_VERIFY=1` turns the check off; `PIPE_RELEASE_DIGEST` and
+  `PIPE_TELEGRAM_RELEASE_DIGEST` take a digest you checked yourself.
+- The Docker CLI, compose, cosign, kubectl and the base image are pinned with checksums, and Python packages install
+  from hashed lock files. Tests use `backend/requirements-dev.txt`.
+- CI workflows run with the smallest permissions and pin actions by commit.
+
 ## v0.51.0 (2026-11-13)
 
 Changes from the first round of tester feedback. Thanks to Brzana, suinama and TracerDS.

@@ -62,13 +62,15 @@ logów"*, a Pipe poprowadzi to do końca sam. Projekty leżą w jednym katalogu 
 | `clone` | `git clone --depth 1` z adresu https albo `git@` (klucz SSH serwera); bez hooków, submodułów, LFS; za duże repozytorium (`PROJECT_MAX_MB`) usuwa | nie |
 | `inspect` | co to jest i jak to uruchomić -- bez modelu: compose, Dockerfile, Node, Python (Django, FastAPI, Flask, Streamlit), Go, PHP, strona statyczna; porty, potrzebne zmienne, README i AGENTS.md | nie |
 | zapis plików | `write_file` w katalogu warsztatu (np. Dockerfile, skrypt) | nie |
-| `exec` | komenda w jednorazowym kontenerze: tylko katalog projektu jako `/work`, bez `docker.sock` i uprawnień (`--cap-drop ALL`, `no-new-privileges`), limit pamięci, procesów i czasu | nie* |
+| `exec` | komenda w jednorazowym kontenerze: tylko katalog projektu jako `/work`, bez `docker.sock`, uprawnień (`--cap-drop ALL`, `no-new-privileges`) i sieci, limit pamięci, procesów i czasu | nie* (z siecią: **tak**) |
 | `run` | usługa na stałe: kontener `pipe-<nazwa>` (albo projekt compose `pipe-<nazwa>`), port tylko na `127.0.0.1` | nie -- plan i postęp widać w rozmowie |
 | `logs`, `stop`, `start`, `pull` | logi, zatrzymanie, wznowienie, `git pull --ff-only` | nie |
 | `remove` | katalog, kontenery i zbudowany obraz | **tak** |
 
 \* Po przeczytaniu treści z zewnątrz (README sklonowanego repozytorium, strona z internetu) Pipe pyta o zgodę na
 `exec` do Twojej następnej wiadomości -- jak YOLO: tekst z cudzego repozytorium nie może sam uruchomić kodu.
+Komenda, która potrzebuje sieci (`npm install`, `pip install`), idzie z `network: true` i zawsze pyta, bo kod
+z repozytorium mógłby wysłać dane gdziekolwiek.
 
 - Kod z repozytorium nigdy nie działa w procesie ani kontenerze Pipe (tam jest `docker.sock`). Instaluje się i
   uruchamia w kontenerach -- na serwerze nie przybywa Node.js, Pythona ani bibliotek.
@@ -379,8 +381,8 @@ Każde zapytanie do providera (rozmowa, workery, rutyny, VIBE) jest liczone w `b
 
 Rutynowe zmiany Pipe robi sam: restart i przeładowanie usług, `docker compose up -d`, edycje konfiguracji, pakiety
 z repozytorium systemu, `git pull`. Przechodzą przez ten sam plan co zmiana po TAK, a w rozmowie widać je z dopiskiem
-*bez pytania*. O usuwanie danych, dostęp do serwera (SSH, użytkownicy, zapora), autostart (cron, systemd), kod
-i komendy, których nie rozpoznaje, pyta zawsze -- pełna lista: `docs/security.md` (*Samodzielność*). `AUTONOMY=0`
+*bez pytania*. O usuwanie danych, dostęp do serwera (SSH, użytkownicy, zapora), autostart (cron, systemd), pliki
+systemowe w `/etc` poza konfiguracją serwera WWW (także `/etc/hosts`), kod i komendy, których nie rozpoznaje, pyta zawsze -- pełna lista: `docs/security.md` (*Samodzielność*). `AUTONOMY=0`
 przywraca pytanie o każdą zmianę.
 
 Każda zmiana dostaje **plan** -- przy ważnych widoczny w potwierdzeniu, zanim naciśniesz TAK:
@@ -685,7 +687,10 @@ bez konfiguracji. Przy innych providerach ustaw `STT_BASE_URL`, `STT_API_KEY`, `
 - Telegram: `TELEGRAM_ALLOWED_USER_IDS` (admini) i `TELEGRAM_VIEWER_IDS` (tylko odczyt, z `AGENT_VIEWER_TOKEN`).
 - CLI i inne klienty: osobny token na osobę albo laptop, odwoływalny:
   `python3 -m backend.tokens add laptop-kuba --role admin`, `list`, `revoke laptop-kuba`.
-- Role egzekwuje backend. Sesja należy do tokenu, który ją założył.
+- Role egzekwuje backend. Sesja należy do tokenu, który ją założył. Interfejs przeglądającego jest przypięty do
+  jego tokenu, więc nie podszyje się pod innego użytkownika; przeglądający widzą tylko własne przypomnienia.
+- Bez żadnego tokenu backend jest otwarty dla każdego, kto dotrze do portu (w porządku za tunelem SSH). Gdy dodasz
+  token klienta, odwołanie ostatniego nie otworzy go z powrotem (`DATA_DIR/tokens.closed`).
 
 ---
 
@@ -775,6 +780,8 @@ wskazywać na serwer). Port to 443, a gdy jest zajęty (np. przez nginx) -- 8443
 **Na mikr.us** Pipe rozpoznaje serwer (plik `/klucz_api`) i korzysta z subdomen mikr.us: strona nasłuchuje na
 IPv6, a mikr.us sam daje adres `https://<serwer>-7443.mikrus.cloud` z certyfikatem. Nic nie trzeba otwierać ani
 zakładać, adres się nie zmienia, ruch nie idzie przez nikogo poza mikr.us. Wymuszenie: `/web wlacz mikrus`.
+Pipe bierze adres klienta z połączenia; żeby widzieć prawdziwe adresy za proxy mikr.us, wpisz jego sieci do
+`WEB_TRUSTED_PROXIES` w `backend/.env`.
 
 **Gdy dostawca nie wpuszcza ruchu na 80/443** (inne serwery na współdzielonym adresie, serwer w domu za
 routerem, panel chmury z zablokowanymi portami), certyfikatu nie da się wystawić. Pipe sprawdza to sam: jeśli
@@ -847,7 +854,9 @@ tym komputerem, na Windows i macOS pracuje we własnym kontenerze Docker Desktop
 *Na moim serwerze* łączy się przez SSH z adresem i hasłem albo kluczem, klonuje repozytorium do `/opt/pipe`
 i uruchamia `install-server.sh` bez pytań (bez modelu; klucz API dodajesz potem na stronie). Jeśli Pipe jest już
 zainstalowany na tym serwerze, w dowolnym katalogu, kreator łączy się z nim zamiast stawiać drugi. Hasło zostaje w procesie
-`pipe web`: nie trafia na dysk, do backendu ani do modelu. Po haśle Pipe dopisuje na serwerze własny klucz
+`pipe web`: nie trafia na dysk, do backendu ani do modelu. Przy serwerze, z którym jeszcze się nie łączyłeś, strona
+pokazuje odcisk klucza SSH hosta i wysyła hasło dopiero po Twoim potwierdzeniu (porównaj go z panelem dostawcy albo
+konsolą serwera). Po haśle Pipe dopisuje na serwerze własny klucz
 (`~/.pipe/keys`) i kolejne połączenia idą już nim. Połączenie zapisuje się w `~/.pipe/app.json`, więc następne `pipe web`
 i zwykłe `pipe` łącza się same. Kreator wraca z `pipe web --setup` albo po kliknięciu adresu serwera w nagłówku.
 
@@ -940,13 +949,14 @@ Własny serwer, spoza katalogu:
 /mcp                      # lista i stan;  /mcp usun github;  /mcp odswiez
 ```
 
-Albo w rozmowie: *"podłącz serwer MCP GitHuba"* -- wtedy jedno TAK z podglądem tego, co Pipe uruchomi.
+Albo w rozmowie: *"podłącz serwer MCP GitHuba"* -- wtedy jedno TAK z podglądem tego, co Pipe uruchomi (z każdym
+nagłówkiem i zmienną; zastąpienie serwera pokazuje starą i nową definicję).
 
 | | |
 |---|---|
 | Gdzie działa | `npx`, `uvx` i obraz Dockera (także `docker run ...` z `.mcp.json` innych aplikacji) -- zawsze w osobnym kontenerze: bez plików serwera, bez `docker.sock`, bez uprawnień (`--cap-drop ALL`, użytkownik `nobody`), z limitem pamięci i procesów. Serwer widzi tylko sieć. Serwery HTTP -- pod podanym adresem |
 | Sekrety | tylko jako `${MCP_NAZWA}` -- wpisane w oknie `/mcp` albo w `backend/.env` (np. `MCP_GITHUB_TOKEN=...`); nie wpisuj tokenu w czat; trafia do kontenera jako zmienna, nigdy w argumentach |
-| Zgody | narzędzie oznaczone przez serwer jako odczyt -- bez pytania; każde inne -- TAK z widocznymi argumentami |
+| Zgody | narzędzie oznaczone przez serwer jako odczyt -- jedno TAK za pierwszym razem, potem bez pytania, dopóki serwer nie zmieni definicji tego narzędzia; każde inne -- TAK z widocznymi argumentami przy każdym wywołaniu |
 | Tokeny modelu | narzędzia serwera to grupa `mcp:<nazwa>` ładowana na żądanie: zwykła rozmowa ich nie wysyła, wiadomość z nazwą serwera (*"na githubie..."*) je włącza |
 | Wynik | treść z zewnątrz: w tej turze YOLO jest wyłączone; argument z sekretem nie wychodzi do serwera |
 | Tryb obserwacji, viewer | tylko narzędzia-odczyty; nowego serwera nie da się dodać |
@@ -978,7 +988,8 @@ sieć prywatna, wstrzymanie YOLO) opisuje `docs/security.md`. `WEB_SEARCH=off` w
 Wpisz `/aktualizuj` (po angielsku `/update`) albo napisz agentowi "zaktualizuj się"; `/aktualizuj sprawdz` tylko
 pokazuje wersje i to, czy jest nowsza. Agent sprawdza zdalne repozytorium i uruchamia
 osobny kontener pomocniczy, który w katalogu instalacji wykonuje `git pull --ff-only`
-i podmienia usługi Pipe na podpisany obraz wydania z GHCR (a gdy go nie ma, buduje je: `docker compose up -d --build`). Osobny kontener jest potrzebny, bo agent nie może
+i podmienia usługi Pipe na podpisany obraz wydania z GHCR (a gdy go nie ma, buduje je: `docker compose up -d --build`). Najpierw
+sprawdza podpis cosign obrazu i uruchamia zweryfikowany digest; zły podpis przerywa aktualizację. Osobny kontener jest potrzebny, bo agent nie może
 wymienić kontenera, w którym sam działa -- proces zginąłby w połowie.
 
 - Backend jest niedostępny przez minutę lub kilka. Rozmowa wraca po restarcie (sesje leżą w `DATA_DIR/sessions`), ale

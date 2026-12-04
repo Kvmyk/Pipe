@@ -27,7 +27,7 @@ Funkcje:
 Konfiguracja w .env (clients/telegram/.env):
   TELEGRAM_BOT_TOKEN=your_bot_token
   TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
-  AGENT_SOCKET=/tmp/vps-agent.sock
+  AGENT_SOCKET=/run/pipe/vps-agent.sock
   TELEGRAM_ALERTS=1          # 0 = nie przesylaj alertow czuwania
   TELEGRAM_VIEWER_IDS=...    # tylko odczyt (wymaga AGENT_VIEWER_TOKEN, takze w backend/.env)
   AGENT_VIEWER_TOKEN=...

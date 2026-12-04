@@ -92,7 +92,8 @@ Viewer może wysyłać obrazy i tekst, ale nie pliki do zapisania. Szczegóły: 
 
 - `TELEGRAM_ALLOWED_USER_IDS` -- administratorzy: wszystko, łącznie z TAK/NIE i `/cofnij`.
 - `TELEGRAM_VIEWER_IDS` -- tylko odczyt: rozmowa, diagnoza, raporty, wykresy i alerty; bez przycisków TAK/NIE
-  i `/cofnij`. Wymaga `AGENT_VIEWER_TOKEN` w `clients/telegram/.env` i tego samego w `backend/.env`. Backend
+  i `/cofnij`. Wymaga `AGENT_VIEWER_TOKEN` w `clients/telegram/.env` i tego samego w `backend/.env`; musi być
+  inny niż `AGENT_TOKEN`, inaczej przeglądający dostają komunikat, że dostęp tylko do odczytu jest wyłączony. Backend
   egzekwuje role sam -- nawet gdyby bot się pomylił, zmiana z tokenem viewera nie zostanie wykonana.
 
 ## Diagramy
@@ -129,7 +130,7 @@ Tekst w backtickach -- w tym komendy w potwierdzeniach -- jest pokazywany dosło
 
 - Python 3.11+
 - Działający backend (`docker-compose up -d` w `backend/`)
-- Dostęp do Unix socket `/tmp/vps-agent.sock`
+- Dostęp do Unix socket `/run/pipe/vps-agent.sock`
 - Token bota Telegram (z @BotFather: https://t.me/botfather)
 
 ## Konfiguracja
@@ -156,7 +157,7 @@ Edytuj `.env`:
 ```env
 TELEGRAM_BOT_TOKEN=1234567890:ABCxyz...
 TELEGRAM_ALLOWED_USER_IDS=123456789
-AGENT_SOCKET=/tmp/vps-agent.sock
+AGENT_SOCKET=/run/pipe/vps-agent.sock
 
 # Musi byc identyczny z AGENT_TOKEN w backend/.env.
 # Zostaw pusty, jesli backend nie wymaga tokenu.
@@ -193,6 +194,14 @@ Pełna lista poniżej (sekcja *Komendy*). Możesz też pisać bezpośrednio, np.
 ## Bezpieczeństwo
 
 Bot milczy dla użytkowników spoza whitelisty -- nie odpowiada żadna wiadomością. Dzięki temu nie ujawnia swojego istnienia nieautoryzowanym osobom.
+
+Działa tylko w czacie prywatnym: w grupie nie odpowiada nic, nawet administratorowi, więc inni członkowie nie zobaczą
+odpowiedzi ani przycisków. Podglądy linków są wyłączone, a linki w odpowiedziach mają postać `tekst (adres)`, więc
+link nie ukryje, dokąd prowadzi. Przeglądający dostają tylko własne przypomnienia, bez próśb o logowanie i zgód MCP.
+
+Socket `/run/pipe/vps-agent.sock` leży w katalogu, do którego wchodzi tylko root. Bot działa jako root (w Dockerze
+compose ustawia `AGENT_SOCKET` i montuje `/run/pipe`); bot uruchomiony ręcznie jako inny użytkownik potrzebuje
+własnego `AGENT_SOCKET`, do którego dotrą oba procesy, nigdy we wspólnym `/tmp`.
 
 ## Komendy
 
