@@ -27,6 +27,8 @@ def test_git_workspace_write(monkeypatch, tmp_path):
     assert not file_ops.workspace_write(ordinary, config)
     assert not file_ops.workspace_write(config, ordinary)
     assert autonomy.path_reason(config)
+    secret = str(tmp_path / "repo" / "tokens.json")
+    assert not file_ops.workspace_write(secret, secret)
 
 
 @pytest.mark.parametrize("cmd", [

@@ -74,11 +74,11 @@ STARTUP_PATTERNS = (
     r"/\.ssh/(authorized_keys|config)$",
     r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git/",
     r"/etc/cron", r"/var/spool/cron", r"/etc/profile\.d/", r"/etc/rc\.local$",
-    r"/\.(profile|bashrc)\.d/",
+    r"/\.(profile|bashrc)\.d/", r"^/(root|home)/(?:[^/]+/)*\.[^/]+(?:/|$)",
 )
 _STARTUP = [re.compile(p) for p in STARTUP_PATTERNS + (
     r"^/etc/(init\.d|rc\d?\.d|update-motd\.d|logrotate\.d)/", r"^/etc/logrotate\.conf$", r"^/etc/(profile|bash\.bashrc|environment)$",
-    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/", r"^/(root|home)/(?:[^/]+/)*\.[^/]+(?:/|$)",
+    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/",
 )]
 _ACCESS = [re.compile(p) for p in (
     r"/\.ssh(/|$)", r"^/etc/ssh/", r"^/etc/sudoers", r"^/etc/pam\.d/", r"^/etc/security/",
@@ -94,7 +94,11 @@ _SYSTEM = [re.compile(p) for p in (
 _CODE = re.compile(r"(\.(php\d?|phtml|phar|jsp|jspx|aspx?|cgi|fcgi|pl|py|rb|sh|bash|zsh|js|mjs|cjs|ts|lua|so)"
                    r"|/\.htaccess|/\.user\.ini)$", re.IGNORECASE)
 # Sekrety (tez do zapisu: .env aplikacji i Pipe trzyma klucze, adres providera LLM, tokeny)
-_SECRET = re.compile(r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/(tokens|mcp_secrets|llm_keys)\.json$|/\.(git-credentials|pgpass|netrc)$|/\.(aws/credentials|docker/config\.json|kube/config)$|/k3s/(server/(node-)?token|agent/token)$")
+_SECRET = re.compile(
+    r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/(tokens|mcp_secrets|llm_keys)\.json$"
+    r"|/\.(git-credentials|pgpass|netrc)$|/\.(aws/credentials|docker/config\.json|kube/config)$"
+    r"|/k3s/(server/(node-)?token|agent/token)$"
+)
 # Opcje `docker run`/`create` dajace kontenerowi hosta (osobny powod pytania, mocniejszy niz "kod")
 _RISKY_CONTAINER = re.compile(r"privileged|docker\.sock|--cap-add|--security-opt|--device|--(pid|ipc|userns|network)[= ]host"
                               r"|[\"'\s-]/:/", re.IGNORECASE)
@@ -125,6 +129,10 @@ _TOP_DIRS = {"/", "/etc", "/var", "/home", "/root", "/opt", "/srv", "/tmp", "/va
              "/run"}
 
 
+def is_secret_path(path: str) -> bool:
+    return bool(_SECRET.search(path))
+
+
 def path_reason(host_path: str, ctx: Context | None = None, content: str | None = None) -> str:
     """Dlaczego zmiana pliku (sciezka hosta) czeka na TAK ('' — rutyna)."""
     path = os.path.normpath(host_path or "/")
@@ -134,7 +142,7 @@ def path_reason(host_path: str, ctx: Context | None = None, content: str | None 
     if any(path == p or path.startswith(p.rstrip("/") + "/") for p in protected if p) \
             or re.search(r"(^|/)backend/data(/|$)", path):
         return _why("pipe")
-    if _SECRET.search(path):
+    if is_secret_path(path):
         return _why("secret")
     if any(p.search(path) for p in _ACCESS):
         return _why("access")

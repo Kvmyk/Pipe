@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncGenerator
 
-from backend.core import audit, executor, runtime, safety
+from backend.core import audit, autonomy, executor, runtime, safety
 from backend.core.events import Event, Progress
 from backend.core.handlers.common import reply
 from backend.core.memory import REDACTION_MARK
@@ -168,7 +168,7 @@ async def handle_write_file(
         tool_name="write_file",
         command=f"write_file(path={host}, content=<{len(content)} znakow>)",
         classification="confirm",
-        auto=False if warning else None,
+        auto=False if warning or autonomy.is_secret_path(host) else None,
         file_path=local,
         file_content=content,
         plan=plan,
@@ -200,7 +200,7 @@ def workspace_write(host: str, real_host: str) -> bool:
         return False
     cfg = _workspace_config()
     return (projects.inside_workspace(cfg, host) and projects.inside_workspace(cfg, real_host)
-            and not startup_file_warning(host) and not startup_file_warning(real_host))
+            and not any(autonomy.is_secret_path(p) or startup_file_warning(p) for p in (host, real_host)))
 
 
 # Pliki uruchamiane automatycznie przy logowaniu/starcie — zapis = trwaly backdoor.
