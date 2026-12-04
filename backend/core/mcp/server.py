@@ -188,7 +188,7 @@ async def _run_command(caller: Caller, args: dict) -> tuple[str, bool]:
     from backend.core import audit, executor, runtime, safety, targets
     from backend.core.approvals import ApprovalError, get_approvals
     from backend.core.handlers.common import format_result
-    from backend.core.security import classify_command
+    from backend.core.security import classify_command, harden_git
     from backend.core.watch import get_watcher
 
     command = str(args.get("command", "") or "").strip()
@@ -209,7 +209,7 @@ async def _run_command(caller: Caller, args: dict) -> tuple[str, bool]:
                   "REFUSED: the command is on Pipe's list of forbidden operations. Do not try to work around it."), True
     if classification == "safe":
         cwd = runtime.to_local("/")
-        stdout, stderr, code = await executor.execute(wrapped, cwd=cwd)
+        stdout, stderr, code = await executor.execute(targets.wrap(target, harden_git(command)), cwd=cwd)
         await audit.log_safe(interface, wrapped, code)
         return format_result(stdout, stderr, code), False
     if caller.role == "viewer":

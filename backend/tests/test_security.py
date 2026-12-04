@@ -49,10 +49,13 @@ class TestClassifyCommandSafe:
         assert classify_command("git branch") == "safe"
 
     def test_network_commands_safe(self):
-        assert classify_command("ping google.com") == "safe"
+        assert classify_command("ping 8.8.8.8") == "safe"
         assert classify_command("netstat") == "safe"
         assert classify_command("ss -tuln") == "safe"
-        assert classify_command("nslookup example.com") == "safe"
+        assert classify_command("nslookup localhost") == "safe"
+        # nazwa w internecie niesie dane w zapytaniu DNS (`<dane>.evil.com`) — jak curl do obcego hosta: pytanie
+        assert classify_command("ping google.com") == "confirm"
+        assert classify_command("nslookup example.com") == "confirm"
 
     def test_system_info_commands_safe(self):
         assert classify_command("whoami") == "safe"
