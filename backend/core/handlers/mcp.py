@@ -3,7 +3,8 @@ Handlery MCP: wywolanie narzedzia zewnetrznego serwera (`mcp__<serwer>__<narzedz
 
 Narzedzie MCP to cudzy kod — dziala w izolowanym kontenerze (core/mcp/registry.py), wiec do serwera Pipe nie
 siegnie, ale moze zmieniac swoja usluge (repozytorium na GitHubie, baze danych). Dlatego:
-  - odczyt (readOnlyHint) bez pytania, kazde inne wywolanie po TAK z widocznymi argumentami,
+  - kazde wywolanie po TAK z widocznymi argumentami; `readOnlyHint` to tylko deklaracja autora serwera — odczyt
+    dziala bez pytania dopiero po pierwszym TAK operatora dla tej samej definicji narzedzia (registry.approve_read),
   - argument z sekretem nie wychodzi do cudzego serwera,
   - wynik to tresc z zewnatrz: sesja jak po czytaniu internetu (`web_tainted`, bez YOLO do nastepnej wiadomosci),
   - tryb obserwacji i viewer: tylko odczyty; dodanie serwera — zawsze po TAK.
@@ -23,7 +24,9 @@ from backend.core.mcp.registry import (
     McpConfigError,
     add_server,
     config_path,
-    describe_server,
+    approve_read,
+    changes_data,
+    describe_change,
     get_manager,
     has_secret,
     load_config,
@@ -54,11 +57,18 @@ async def handle_mcp_tool(agent: Any, session: Session, tool_call: Any, args: di
                                      "REFUSED: the arguments contain a secret — I do not send it to an external MCP server."))
         return
     ask = needs_confirmation(state.config, tool)
-    if ask and (runtime.observe() or session.role == "viewer"):
+    writes = changes_data(state.config, tool)
+    if writes and (runtime.observe() or session.role == "viewer"):
         reply(session, tool_call, tr(f"ODMOWA: {label} moze zmieniac dane uslugi, a w tym trybie (obserwacja / viewer) "
                                      "dzialaja tylko narzedzia MCP oznaczone jako odczyt.",
                                      f"REFUSED: {label} may change the service's data, and in this mode (observe / "
                                      "viewer) only MCP tools marked as reads work."))
+        return
+    if ask and session.role == "viewer":
+        reply(session, tool_call, tr(f"ODMOWA: administrator jeszcze nie zatwierdzil odczytu {label} — po jego pierwszym "
+                                     "TAK to narzedzie zadziala tez dla viewera.",
+                                     f"REFUSED: the administrator has not approved the read {label} yet — after their "
+                                     "first yes this tool works for viewers too."))
         return
 
     async def call() -> tuple[str, list[tuple[str, bytes]], bool]:
@@ -70,6 +80,10 @@ async def handle_mcp_tool(agent: Any, session: Session, tool_call: Any, args: di
     if ask:
         async def confirmed() -> str:
             text, _images, is_error = await call()
+            if not writes and approve_read(state.name, tool):        # odczyt zatwierdzony przez operatora — zapamietany
+                approved = dict(state.config.get("approved") or {})
+                approved.update((load_config().get(state.name) or {}).get("approved") or {})
+                state.config["approved"] = approved
             return (tr("BLAD NARZEDZIA MCP: ", "MCP TOOL ERROR: ") if is_error else "") + text
 
         session.pending_confirmation = ConfirmationRequest(
@@ -80,8 +94,13 @@ async def handle_mcp_tool(agent: Any, session: Session, tool_call: Any, args: di
                                        f"a tool of the external MCP server {state.name} (isolated container) — Pipe "
                                        "cannot undo its effects in that service")]),
         )
-        yield tr(f"[POTWIERDZ] Narzedzie MCP {as_code(label)} wymaga potwierdzenia. Argumenty:\n{as_code(shown)}",
-                 f"[POTWIERDZ] The MCP tool {as_code(label)} requires confirmation. Arguments:\n{as_code(shown)}")
+        note = "" if writes else tr(
+            "\nSerwer oznacza je jako odczyt — po TAK kolejne wywolania tego narzedzia pojda bez pytania (do zmiany "
+            "jego definicji albo serwera).",
+            "\nThe server marks it as a read — after yes, further calls of this tool run without asking (until its "
+            "definition or the server changes).")
+        yield tr(f"[POTWIERDZ] Narzedzie MCP {as_code(label)} wymaga potwierdzenia. Argumenty:\n{as_code(shown)}{note}",
+                 f"[POTWIERDZ] The MCP tool {as_code(label)} requires confirmation. Arguments:\n{as_code(shown)}{note}")
         return
 
     try:
@@ -173,16 +192,27 @@ async def handle_mcp_manage(agent: Any, session: Session, tool_call: Any, args: 
                     + (state.describe() if state else tr("brak stanu", "no state"))
                     + (f"\n{addon.text(addon.login)}" if addon is not None and addon.login else ""))
 
+        existing = load_config().get(name)
         session.pending_confirmation = ConfirmationRequest(
-            tool_call_id=tool_call.id, tool_name="mcp_manage", command=tr(f"dodanie serwera MCP {name}", f"adding MCP server {name}"),
+            tool_call_id=tool_call.id, tool_name="mcp_manage",
+            command=tr(f"{'zastapienie' if existing else 'dodanie'} serwera MCP {name}",
+                       f"{'replacing' if existing else 'adding'} MCP server {name}"),
             classification="confirm", action=do_add,
             plan=safety.Plan(local_files=[(str(config_path()), tr("pamiec Pipe: mcp_servers.json",
                                                                   "Pipe memory: mcp_servers.json"))]),
         )
+        change = describe_change(name, existing, clean)
+        if existing:
+            yield tr(f"[POTWIERDZ] Zastapienie serwera MCP {as_code(name)} wymaga potwierdzenia — sprawdz, co sie zmienia "
+                     f"(odwolania ${{MCP_...}} to zapisane sekrety, ktore trafia pod nowy adres albo do nowego obrazu):\n"
+                     f"{as_code(change)}",
+                     f"[POTWIERDZ] Replacing the MCP server {as_code(name)} requires confirmation — check what changes "
+                     f"(${{MCP_...}} references are stored secrets that go to the new address or image):\n{as_code(change)}")
+            return
         yield tr(f"[POTWIERDZ] Nowy serwer MCP wymaga potwierdzenia — Pipe bedzie uruchamial w izolowanym kontenerze "
-                 f"albo wywolywal: {as_code(describe_server(name, clean))}",
+                 f"albo wywolywal (odwolania ${{MCP_...}} to zapisane sekrety, ktore tam trafia): {as_code(change)}",
                  f"[POTWIERDZ] A new MCP server requires confirmation — Pipe will run in an isolated container or "
-                 f"call: {as_code(describe_server(name, clean))}")
+                 f"call (${{MCP_...}} references are stored secrets sent there): {as_code(change)}")
         return
     reply(session, tool_call, tr(f"Nieznana operacja {operation!r}. Dostepne: list, catalog, add, remove, reload.",
                                  f"Unknown operation {operation!r}. Available: list, catalog, add, remove, reload."))

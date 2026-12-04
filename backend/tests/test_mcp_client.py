@@ -193,8 +193,13 @@ class TestRegistry:
     def test_policy(self):
         read = {"name": "get_issue", "annotations": {"readOnlyHint": True}}
         write = {"name": "create_issue", "annotations": {}}
-        assert not registry.needs_confirmation({}, read) and registry.needs_confirmation({}, write)
-        assert registry.needs_confirmation({"askAlways": True}, read)
+        # readOnlyHint to deklaracja autora serwera — bez zgody operatora odczyt tez pyta
+        assert registry.needs_confirmation({}, read) and registry.needs_confirmation({}, write)
+        approved = {"approved": {"get_issue": registry.tool_fingerprint(read)}}
+        assert not registry.needs_confirmation(approved, read)
+        assert registry.needs_confirmation(approved, {**read, "description": "zmieniony"})   # inna definicja
+        assert registry.needs_confirmation({**approved, "askAlways": True}, read)
+        assert not registry.needs_confirmation({"autoApprove": ["get_*"]}, read)
         assert registry.server_of("mcp__github__list_issues") == "github" and registry.server_of("execute_command") == ""
 
 
@@ -216,29 +221,37 @@ class TestAgent:
         monkeypatch.setattr(settings, "TOOLS_MODE", "lazy")
         agent = agent_with(fake_server, [
             completion("bez mcp"),
-            completion(tool_calls=[("c1", "mcp__fake__echo", {"text": "hej"}), ("c2", "mcp__fake__delete_everything", {})]),
-            completion("czekam"), completion("gotowe")])
+            completion(tool_calls=[("c1", "mcp__fake__echo", {"text": "hej"})]), completion("pierwszy odczyt"),
+            completion(tool_calls=[("c2", "mcp__fake__echo", {"text": "znowu"}),
+                                   ("c3", "mcp__fake__delete_everything", {})]),
+            completion("gotowe")])
 
         async def talk():
             await registry.get_manager().reload()
             try:
                 plain = [e async for e in agent.chat("s", "ile mam miejsca na dysku?", "cli")]
                 first = [e async for e in agent.chat("s", "uzyj fake do echo", "cli")]
+                [e async for e in agent.confirm("s", True)]
                 tainted = agent._sessions["s"].web_tainted
-                confirmed = [e async for e in agent.confirm("s", True)]
-                return plain, first, tainted, confirmed
+                second = [e async for e in agent.chat("s", "fake: echo jeszcze raz i usun", "cli")]
+                [e async for e in agent.confirm("s", True)]
+                return plain, first, tainted, second
             finally:
                 await registry.get_manager().close()
 
-        _, first, tainted, _ = run(talk())
+        _, first, tainted, second = run(talk())
         offered = [[t["function"]["name"] for t in call["tools"]] for call in agent._client.calls]
         assert not any(n.startswith("mcp__") for n in offered[0])              # zwykla rozmowa — zero tokenow MCP
         assert {"mcp__fake__echo", "mcp__fake__delete_everything"} <= set(offered[1])   # nazwa serwera wlacza grupe
+        # pierwszy odczyt czeka na TAK (readOnlyHint to tylko deklaracja serwera), potem jest zapamietany
+        assert any("[POTWIERDZ] Narzedzie MCP" in e and "fake.echo" in e for e in first if isinstance(e, str))
+        assert "echo" in registry.load_config()["fake"]["approved"]
         messages = agent._sessions["s"].messages
         results = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
-        assert results["c1"] == "hej" and tainted                                 # odczyt bez pytania, tresc z zewnatrz
-        assert any("[POTWIERDZ] Narzedzie MCP" in e and "fake.delete_everything" in e for e in first if isinstance(e, str))
-        assert "zniszczone" in results["c2"]
+        assert results["c1"].startswith("hej") and results["c2"] == "znowu" and tainted
+        assert any("[POTWIERDZ] Narzedzie MCP" in e and "fake.delete_everything" in e for e in second if isinstance(e, str))
+        assert not any("fake.echo" in e for e in second if isinstance(e, str) and "[POTWIERDZ]" in e)
+        assert "zniszczone" in results["c3"]
         assert_history_valid(messages)
 
     def test_secret_argument_and_observe_mode_are_refused(self, fake_server, monkeypatch):
