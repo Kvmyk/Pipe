@@ -72,13 +72,13 @@ def _why(kind: str) -> str:
 STARTUP_PATTERNS = (
     r"/\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_login|bash_logout)$",
     r"/\.ssh/(authorized_keys|config)$",
-    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git/hooks/",
+    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git/",
     r"/etc/cron", r"/var/spool/cron", r"/etc/profile\.d/", r"/etc/rc\.local$",
     r"/\.(profile|bashrc)\.d/",
 )
 _STARTUP = [re.compile(p) for p in STARTUP_PATTERNS + (
     r"^/etc/(init\.d|rc\d?\.d|update-motd\.d|logrotate\.d)/", r"^/etc/logrotate\.conf$", r"^/etc/(profile|bash\.bashrc|environment)$",
-    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/", r"/\.git/",
+    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/", r"^/(root|home)/(?:[^/]+/)*\.[^/]+(?:/|$)",
 )]
 _ACCESS = [re.compile(p) for p in (
     r"/\.ssh(/|$)", r"^/etc/ssh/", r"^/etc/sudoers", r"^/etc/pam\.d/", r"^/etc/security/",
@@ -86,7 +86,7 @@ _ACCESS = [re.compile(p) for p in (
     r"^/etc/hosts\.(allow|deny)$", r"^/etc/polkit", r"^/etc/letsencrypt/", r"^/etc/ssl/private/",
 )]
 _SYSTEM = [re.compile(p) for p in (
-    r"^/(usr|bin|sbin|lib|lib32|lib64|libx32|boot|proc|sys|dev)(/|$)", r"^/etc/ld\.so\.", r"^/etc/(fstab|crypttab)$",
+    r"^/(run|usr|bin|sbin|lib|lib32|lib64|libx32|boot|proc|sys|dev)(/|$)", r"^/etc/ld\.so\.", r"^/etc/(fstab|crypttab)$",
     r"^/etc/default/grub", r"^/etc/(modprobe\.d|modules|udev|sysctl)", r"^/etc/apt/", r"^/etc/yum\.repos\.d/",
     r"^/etc/apk/", r"^/etc/docker/", r"^/var/lib/docker/", r"^/etc/(containerd|systemd-networkd|netplan|network)/",
 )]
@@ -94,7 +94,7 @@ _SYSTEM = [re.compile(p) for p in (
 _CODE = re.compile(r"(\.(php\d?|phtml|phar|jsp|jspx|aspx?|cgi|fcgi|pl|py|rb|sh|bash|zsh|js|mjs|cjs|ts|lua|so)"
                    r"|/\.htaccess|/\.user\.ini)$", re.IGNORECASE)
 # Sekrety (tez do zapisu: .env aplikacji i Pipe trzyma klucze, adres providera LLM, tokeny)
-_SECRET = re.compile(r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/tokens\.json$|/llm_keys\.json$")
+_SECRET = re.compile(r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/(tokens|mcp_secrets|llm_keys)\.json$|/\.(git-credentials|pgpass|netrc)$|/\.(aws/credentials|docker/config\.json|kube/config)$|/k3s/(server/(node-)?token|agent/token)$")
 # Opcje `docker run`/`create` dajace kontenerowi hosta (osobny powod pytania, mocniejszy niz "kod")
 _RISKY_CONTAINER = re.compile(r"privileged|docker\.sock|--cap-add|--security-opt|--device|--(pid|ipc|userns|network)[= ]host"
                               r"|[\"'\s-]/:/", re.IGNORECASE)
@@ -140,7 +140,7 @@ def path_reason(host_path: str, ctx: Context | None = None, content: str | None 
         return _why("access")
     if any(p.search(path) for p in _STARTUP):
         return _why("startup")
-    if any(p.search(path) for p in _SYSTEM):
+    if any(p.search(path) for p in _SYSTEM) or (path.startswith("/etc/") and not _WEB_CONF.match(path)):
         return _why("system")
     if _CODE.search(path) or _CONTAINER_DEF.search(path):
         return _why("code")
