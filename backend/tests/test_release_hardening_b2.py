@@ -309,3 +309,86 @@ class TestLinks:
     def test_unclosed_anchor_is_not_a_link(self):
         shown = tg_format.to_telegram_html('<a href="https://evil.example">klik')
         assert "<a " not in shown and "&lt;a href=" in shown
+
+
+# ─── Punkt 3: przegladajacy bez tokenu i powrot trybu otwartego ─────────────
+
+class TestOpenModeNeverComesBack:
+
+    @pytest.fixture
+    def auth(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DATA_DIR", str(tmp_path))
+        from backend import tokens
+        from backend.config import settings
+        from backend.core import auth
+        monkeypatch.setattr(settings, "AGENT_TOKEN", "")
+        monkeypatch.setattr(settings, "AGENT_VIEWER_TOKEN", "")
+        return auth, tokens, tmp_path
+
+    def test_open_only_without_a_token(self, auth):
+        auth, _, _ = auth
+        assert auth.authorize("") == ("open", "admin")
+        assert auth.authorize("cokolwiek") is None
+
+    def test_revoking_the_last_token_keeps_the_door_closed(self, auth):
+        auth, tokens, _ = auth
+        token = tokens.add("laptop", "viewer")
+        assert auth.authorize(token) == ("token:laptop", "viewer")
+        assert tokens.revoke("laptop")
+        assert auth.authorize(token) is None and auth.authorize("") is None
+
+    def test_tokens_from_before_the_marker_count(self, auth):
+        auth, tokens, path = auth
+        tokens.add("laptop", "admin")
+        (path / "tokens.closed").unlink()
+        assert tokens.revoke("laptop")
+        assert auth.authorize("") is None
+
+    @pytest.mark.parametrize("content", ["{niepoprawny", '{"a": 1}'])
+    def test_broken_token_file_does_not_open_the_server(self, auth, content):
+        auth, _, path = auth
+        (path / "tokens.json").write_text(content, encoding="utf-8")
+        assert auth.authorize("") is None
+
+    def test_web_devices_do_not_close_open_mode(self, auth):
+        auth, tokens, _ = auth
+        device = tokens.add("web-telefon-ab12", "admin")
+        assert auth.authorize("") == ("open", "admin")
+        tokens.revoke("web-telefon-ab12")
+        assert auth.authorize("") == ("open", "admin") and auth.authorize(device) is None
+
+
+class TestViewerNeedsOwnToken:
+
+    @pytest.fixture
+    def bot(self, monkeypatch):
+        pytest.importorskip("telegram")
+        import bot
+        monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {1})
+        monkeypatch.setattr(bot, "VIEWER_USER_IDS", {7})
+        monkeypatch.setattr(bot, "AGENT_TOKEN", "admin-token")
+        monkeypatch.setattr(bot, "_clients", {})
+        return bot
+
+    @pytest.mark.parametrize("viewer_token", ["", "admin-token"])
+    def test_viewer_without_own_token_is_refused(self, bot, monkeypatch, viewer_token):
+        import asyncio
+        from types import SimpleNamespace
+        monkeypatch.setattr(bot, "AGENT_VIEWER_TOKEN", viewer_token)
+        assert not bot._is_allowed(7) and bot._is_allowed(1)
+        with pytest.raises(PermissionError):
+            bot.get_client(7)
+        replies = []
+
+        async def reply_text(text, **kwargs):
+            replies.append(text)
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=7), effective_chat=SimpleNamespace(type="private"),
+                                 effective_message=SimpleNamespace(reply_text=reply_text), callback_query=None)
+        with pytest.raises(bot.ApplicationHandlerStop):
+            asyncio.run(bot._private_only(update, None))
+        assert "AGENT_VIEWER_TOKEN" in replies[0]
+
+    def test_viewer_with_own_token_uses_it(self, bot, monkeypatch):
+        monkeypatch.setattr(bot, "AGENT_VIEWER_TOKEN", "viewer-token")
+        assert bot._is_allowed(7) and bot.get_client(7).token == "viewer-token"
+        assert bot.get_client(1).token == "admin-token"
