@@ -210,7 +210,6 @@
       let result = null;
       try {
         const response = await fetch("/api/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
-        request.password = "";
         if (!response.ok) {
           let message = "HTTP " + response.status;
           try { message = (await response.json()).error || message; } catch (_) { /* brak tresci */ }
@@ -234,6 +233,8 @@
       } catch (error) { result = { ok: false, error: error.message }; }
       running = false;
       form.password = "";
+      const unknownKey = !!(result && !result.ok && result.fingerprint);
+      if (!unknownKey) request.password = "";       // przy pytaniu o odcisk haslo czeka w pamieci na decyzje
       if (result && result.ok) {
         status.className = "status ok"; status.textContent = t("ob_ready");
         const go = el("button", "btn yes", t("ob_open"));
@@ -244,8 +245,14 @@
       }
       status.className = "status bad"; status.textContent = (result && result.error) || t("ob_failed");
       const back = el("button", "btn no", t("back"));
-      back.type = "button"; back.addEventListener("click", whereStep);
-      card.appendChild(foot(t("ob_failedHint"), [back]).bar);
+      back.type = "button"; back.addEventListener("click", () => { request.password = ""; whereStep(); });
+      if (!unknownKey) { card.appendChild(foot(t("ob_failedHint"), [back]).bar); return; }
+      // Nieznany serwer przy hasle: pelny odcisk osobno, polaczenie dopiero po wyraznej zgodzie.
+      log.textContent = result.fingerprint;
+      const trust = el("button", "btn yes", t("ob_trust"));
+      trust.type = "button";
+      trust.addEventListener("click", () => progressStep({ ...request, fingerprint: result.fingerprint }));
+      card.appendChild(foot(t("ob_trustHint"), [back, trust]).bar);
     }
 
     // ------------------------------------------------------------ otwieranie

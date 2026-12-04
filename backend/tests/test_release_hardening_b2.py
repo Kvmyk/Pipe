@@ -392,3 +392,89 @@ class TestViewerNeedsOwnToken:
         monkeypatch.setattr(bot, "AGENT_VIEWER_TOKEN", "viewer-token")
         assert bot._is_allowed(7) and bot.get_client(7).token == "viewer-token"
         assert bot.get_client(1).token == "admin-token"
+
+
+# ─── Punkt 6: haslo SSH nie idzie do nieznanego serwera bez zgody ───────────
+
+class TestUnknownHostKeyNeedsApproval:
+
+    @pytest.fixture
+    def appsetup(self, tmp_path, monkeypatch):
+        import appsetup
+        monkeypatch.setattr(appsetup, "APP_DIR", tmp_path / ".pipe")
+        monkeypatch.setattr(appsetup, "_known_hosts", lambda: tmp_path / ".ssh" / "known_hosts")
+        return appsetup
+
+    def test_password_waits_for_the_fingerprint(self, appsetup, tmp_path):
+        """Prawdziwy paramiko: serwer w tym procesie liczy proby logowania haslem."""
+        paramiko = pytest.importorskip("paramiko")
+        import socket
+        import threading
+
+        host_key, attempts, transports = paramiko.RSAKey.generate(2048), [], []
+
+        class Server(paramiko.ServerInterface):
+            def get_allowed_auths(self, username):
+                return "password"
+
+            def check_auth_password(self, username, password):
+                attempts.append(password)
+                return paramiko.AUTH_FAILED
+
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                transport = paramiko.Transport(connection)
+                transport.add_server_key(host_key)
+                transports.append(transport)
+                transport.start_server(threading.Event(), server=Server())
+
+        threading.Thread(target=serve, daemon=True).start()
+        params = {"host": "127.0.0.1", "port": str(listener.getsockname()[1]), "password": "tajne"}
+        known = tmp_path / ".ssh" / "known_hosts"
+        try:
+            with pytest.raises(appsetup.HostKeyUnconfirmed) as caught:
+                appsetup.deploy_server(params, lambda line: None)
+            fingerprint = caught.value.fingerprint
+            assert fingerprint == appsetup._fingerprint(host_key) and fingerprint in str(caught.value)
+            assert attempts == [] and not known.exists()
+            with pytest.raises(appsetup.HostKeyUnconfirmed):
+                appsetup.deploy_server({**params, "fingerprint": "SHA256:inny"}, lambda line: None)
+            assert attempts == []
+            with pytest.raises(appsetup.SetupError):              # po zgodzie dochodzi do logowania (tu odrzuconego)
+                appsetup.deploy_server({**params, "fingerprint": fingerprint}, lambda line: None)
+            assert attempts == ["tajne"] and "ssh-rsa" in known.read_text()
+            with pytest.raises(appsetup.SetupError) as known_now:       # znany klucz nie pyta drugi raz
+                appsetup.deploy_server(params, lambda line: None)
+            assert not isinstance(known_now.value, appsetup.HostKeyUnconfirmed) and attempts == ["tajne", "tajne"]
+        finally:
+            listener.close()
+            for transport in transports:
+                transport.close()
+
+    def test_web_bridge_passes_the_fingerprint_both_ways(self, appsetup):
+        sys.path.insert(0, str(ROOT / "clients" / "webui"))
+        from backend.tests.test_app_setup import TestBridgeSetupMode
+
+        class Setup(TestBridgeSetupMode.FakeSetup):
+            def run(self, request, progress, lang):
+                self.requests.append(dict(request))
+                raise appsetup.HostKeyUnconfirmed("nieznany serwer", "SHA256:abc")
+
+        helper, seen = TestBridgeSetupMode(), {}
+        helper.FakeSetup = Setup
+
+        async def scenario(http, bridge, setup, received):
+            body = json.dumps({"kind": "server", "host": "vps", "password": "x", "fingerprint": "SHA256:old"}).encode()
+            seen["setup"] = setup
+            return await http._http(bridge.port, "POST", "/api/setup", helper._headers(bridge), body)
+
+        _, _, payload = helper._go(scenario)
+        assert json.loads(payload.decode().strip().splitlines()[-1]) == {
+            "done": True, "ok": False, "error": "nieznany serwer", "fingerprint": "SHA256:abc"}
+        assert seen["setup"].requests[0]["fingerprint"] == "SHA256:old"

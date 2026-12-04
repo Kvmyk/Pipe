@@ -354,7 +354,7 @@ class WebBridge:
             raise HttpError(400, "expected kind: local | server")
         if self._setup_lock.locked():
             raise HttpError(409, "setup already running")
-        request = {key: str(payload.get(key) or "")[:4096] for key in ("kind", "host", "port", "user", "password", "key")}
+        request = {key: str(payload.get(key) or "")[:4096] for key in ("kind", "host", "port", "user", "password", "key", "fingerprint")}
         view = str(payload.get("view") or "")
         async with self._setup_lock:
             writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\n"
@@ -378,7 +378,10 @@ class WebBridge:
             try:
                 host, port, token, label = task.result()
             except Exception as exc:
-                await self._line(writer, {"done": True, "ok": False, "error": str(exc)})
+                failed = {"done": True, "ok": False, "error": str(exc)}
+                if getattr(exc, "fingerprint", ""):                   # nieznany klucz SSH: strona pyta o zgode
+                    failed["fingerprint"] = exc.fingerprint
+                await self._line(writer, failed)
                 return
             self.backend_host, self.backend_port, self.token, self.server_label = host, port, token, label
             if view:
