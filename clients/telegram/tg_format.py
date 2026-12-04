@@ -960,17 +960,29 @@ def reminder_recipients(event: dict, admins: set[int], viewers: set[int]) -> lis
     return sorted(admins)
 
 
+# Znaki sterujace, przelaczniki kierunku pisma i znaki zerowej szerokosci — jak backend/core/text.py.
+_HIDDEN_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def visible(text: str) -> str:
+    """Zamienia niewidoczne/sterujace znaki na zapis \\xNN (\\n i \\t zostaja)."""
+    return _HIDDEN_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def format_approval(event: dict) -> str:
-    """Prosba o zgode dla zewnetrznego agenta (MCP) — komenda doslownie, plan bezpiecznika."""
-    agent = html.escape(str(event.get("requested_by", "?")))
-    target = html.escape(str(event.get("target", "local")))
+    """Prosba o zgode dla zewnetrznego agenta (MCP) — komenda i powod (tekst od niego) doslownie, plan bezpiecznika."""
+    def field(name: str, default: str = "") -> str:
+        return html.escape(visible(str(event.get(name) or default)), quote=False)
+
+    agent, target = field("requested_by", "?"), field("target", "local")
     lines = [tr(f"<b>ZGODA</b> — agent <code>{agent}</code> chce wykonac na celu <code>{target}</code>:",
                 f"<b>APPROVAL</b> — agent <code>{agent}</code> wants to run on target <code>{target}</code>:"),
-             f"<pre>{html.escape(str(event.get('command', '')))}</pre>"]
+             f"<pre>{field('command')}</pre>"]
     if event.get("reason"):
-        lines.append(f"<i>{tr('Powod', 'Reason')}: {html.escape(str(event['reason']))}</i>")
+        lines.append(tr("Powod (napisal go agent):", "Reason (written by the agent):"))
+        lines.append(f"<pre>{field('reason')}</pre>")
     if event.get("plan"):
-        lines.append(html.escape(str(event["plan"])))
+        lines.append(field("plan"))
     lines.append(tr("<i>Zgoda wygasa po 30 minutach.</i>", "<i>The approval expires after 30 minutes.</i>"))
     return "\n".join(lines)
 

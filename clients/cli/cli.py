@@ -512,6 +512,17 @@ def auth_hint(token_sent: bool) -> str:
         "The token is AGENT_TOKEN in backend/.env on the server, e.g. [bold]grep AGENT_TOKEN ~/pipe/backend/.env[/bold]."))
 
 
+# ─── Tekst od backendu ────────────────────────────────────────────────────────
+
+# Znaki sterujace (ESC, OSC...), przelaczniki kierunku pisma i znaki zerowej szerokosci — jak backend/core/text.py.
+_HIDDEN_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def visible(text: str) -> str:
+    """Zamienia niewidoczne/sterujace znaki na zapis \\xNN (\\n i \\t zostaja)."""
+    return _HIDDEN_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 # ─── Wyświetlanie ─────────────────────────────────────────────────────────────
 
 _COMMAND_TOOLS = {"execute_command", "remote_exec", "git_command"}
@@ -707,6 +718,23 @@ def _confirmation(text: str) -> Panel:
         parts.append(Padding(table, (0, 0, 0, 1)))
     return Panel(Group(*parts), title=tr(" Potrzebuję Twojej zgody ", " I need your approval "), title_align="left",
                  border_style="yellow", box=box.ROUNDED, padding=(1, 2, 0, 2))
+
+
+def _approval_panel(item: dict) -> Panel:
+    """Zgoda dla zewnetrznego agenta (MCP): komenda i powod to tekst od niego — doslownie, bez Markdowna."""
+    def field(name: str, default: str = "") -> str:
+        return visible(str(item.get(name) or default))
+
+    parts: list = [Text(f"{tr('Cel', 'Target')}: {field('target', 'local')}", style="dim"),
+                   Padding(Text.assemble(("$ ", "dim"), (field("command"), "bold"), overflow="fold"), (0, 0, 1, 2))]
+    if item.get("reason"):
+        parts.append(Text(tr("Powód (napisał go agent):", "Reason (written by the agent):"), style="dim"))
+        parts.append(Padding(Text(field("reason"), overflow="fold"), (0, 0, 1, 2)))
+    if item.get("plan"):
+        parts.append(Text(field("plan"), overflow="fold"))
+    title = f" {tr('Zgoda', 'Approval')} {field('id')} — agent {field('requested_by')} "
+    return Panel(Group(*parts), title=Text(title), title_align="left", border_style="yellow", box=box.ROUNDED,
+                 padding=(1, 2, 0, 2))
 
 
 def _print_response(text: str, status: str) -> None:
@@ -1871,10 +1899,7 @@ async def _handle_slash(user_input: str, client: "RemoteClient") -> bool:
         if not pending:
             console.print(tr("[dim]Nic nie czeka na zgodę.[/dim]", "[dim]Nothing is waiting for approval.[/dim]"))
         for item in pending:
-            console.print(Rule(f"[bold]{tr('Zgoda', 'Approval')} {escape(item['id'])}[/bold] — agent {escape(item['requested_by'])}"))
-            console.print(Markdown(f"{tr('Cel', 'Target')} `{item['target']}`: `{item['command']}`\n\n"
-                                   + (f"{tr('Powód', 'Reason')}: {item['reason']}\n\n" if item.get("reason") else "")
-                                   + (item.get("plan") or "")))
+            console.print(_approval_panel(item))
             try:
                 decision = Confirm.ask(tr("[yellow]Zatwierdzić?[/yellow]", "[yellow]Approve?[/yellow]"), default=False)
             except (KeyboardInterrupt, EOFError):

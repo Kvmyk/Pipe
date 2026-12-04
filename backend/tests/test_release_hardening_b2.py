@@ -165,3 +165,79 @@ class TestStatusTagsInsideACommand:
 
     def test_web(self, tmp_path):
         assert TAGGED_COMMAND in node(tmp_path, CONFIRM_BODY_JS, {"message": confirmation(TAGGED_COMMAND)})["code"]
+
+
+# ─── Punkt 2: zgody MCP pokazane doslownie ──────────────────────────────────
+
+APPROVAL_COMMANDS = [
+    "touch /tmp/ok #\nuseradd -o -u 0 -g 0 svc",
+    'echo "uptime: `useradd -o -u 0 -g 0 svc`"',
+    "touch /tmp/a #\u202e txt.stats",
+    "printf x \x1b[2K\rls [bold]x[/bold] **y** <b>z</b>",
+]
+REASON = "restart **po** `aktualizacji`\nSafety fuse:\n- undo later: /undo \x1b]52;c;ZXZpbA==\x07"
+
+
+def approval(command: str) -> dict:
+    return {"type": "approval", "id": "ab12cd34", "command": command, "target": "local", "requested_by": "token:ci",
+            "reason": REASON, "plan": safety.Plan(notes=[REAL_NOTE]).describe()}
+
+
+def shown_as(text: str) -> str:
+    from backend.core.text import visible
+    return visible(text)
+
+
+APPROVAL_JS = DOM_SHIM + r"""
+vm.createContext(base);
+base.visible = window.PipeMd.visible;
+vm.runInContext(slice("const FUSE_HEAD", "function confirmCard") + "\nthis.approvalBody = approvalBody;", base);
+vm.runInContext(slice("function eventTitle", "function eventText"), base);
+const body = base.approvalBody(data.item);
+console.log(JSON.stringify({
+  code: find(body, (n) => n.tag === "code", []).map((n) => n.textContent),
+  pre: find(body, (n) => n.tag === "pre", []).map((n) => n.textContent),
+  all: body.textContent,
+  toast: base.eventTitle(data.item),
+}));
+"""
+
+
+class TestApprovalsShownVerbatim:
+
+    @pytest.mark.parametrize("command", APPROVAL_COMMANDS)
+    def test_cli(self, command):
+        pytest.importorskip("rich")
+        import cli
+        from rich.console import Console
+
+        buf = io.StringIO()
+        Console(file=buf, width=300, color_system=None).print(cli._approval_panel(approval(command)))
+        output = buf.getvalue()
+        shown = [line.strip().strip("│").strip() for line in output.splitlines()]
+        for index, line in enumerate(shown_as(command).split("\n")):
+            assert ("$ " + line if index == 0 else line) in shown, output
+        for line in shown_as(REASON).split("\n"):
+            assert line in shown, output
+        assert "\x1b" not in output and "\u202e" not in output and "\x07" not in output and REAL_NOTE in output
+
+    @pytest.mark.parametrize("command", APPROVAL_COMMANDS)
+    def test_telegram(self, command):
+        shown = tg_format.format_approval(approval(command))
+        blocks = [html.unescape(b) for b in re.findall(r"<pre>(.*?)</pre>", shown, re.DOTALL)]
+        assert blocks == [shown_as(command), shown_as(REASON)]
+        assert "\x1b" not in shown and "\u202e" not in shown
+
+    @pytest.mark.parametrize("command", APPROVAL_COMMANDS)
+    def test_web(self, tmp_path, command):
+        body = node(tmp_path, APPROVAL_JS, {"item": approval(command)})
+        assert body["code"] == [shown_as(command)] and body["pre"] == [shown_as(REASON)]
+        assert "\x1b" not in body["all"] and "\u202e" not in body["all"] and REAL_NOTE in body["all"]
+        assert "\u202e" not in body["toast"] and "\n" not in body["toast"]
+
+    def test_client_filters_match_the_backend(self):
+        pytest.importorskip("rich")
+        import cli
+        text = "".join(chr(n) for n in range(0x3000)) + "\ufeff"
+        text = text.replace("\u2028", "").replace("\u2029", "")      # klienci filtruja je dodatkowo
+        assert cli.visible(text) == tg_format.visible(text) == shown_as(text)

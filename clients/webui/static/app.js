@@ -5,7 +5,7 @@
   const config = JSON.parse(document.getElementById("pipe-config").textContent || "{}");
   const { t } = window.PipeI18n;
   window.PipeI18n.setLang(config.lang);
-  const { render: md, el, diffBlock } = window.PipeMd;
+  const { render: md, el, diffBlock, visible } = window.PipeMd;
   const $ = (id) => document.getElementById(id);
   let session = config.session || String(Date.now());
   // Po zmianie jezyka strona odswieza sie w nowym — rozmowa z agentem (sesja) zostaje ta sama.
@@ -324,6 +324,20 @@
       box.appendChild(line);
     });
     return box;
+  }
+
+  // Zgoda dla zewnetrznego agenta (MCP): komenda i powod to tekst od niego — doslownie, bez Markdowna.
+  function approvalBody(item) {
+    const body = el("div", "body");
+    body.appendChild(el("p", "", t("approvalTarget") + ": " + visible(item.target || "local")));
+    body.appendChild(el("code", "cmd-line", visible(item.command)));
+    if (item.reason) {
+      body.appendChild(el("p", "", t("approvalReason") + ":"));
+      body.appendChild(el("pre", "", visible(item.reason)));
+    }
+    const plan = visible(item.plan).split("\n");
+    if (item.plan) body.appendChild(fuseBlock(plan[0].replace(/:$/, ""), plan.slice(1).map((row) => row.replace(/^- /, ""))));
+    return body;
   }
 
   function confirmCard(text) {
@@ -1068,7 +1082,7 @@
       case "routine": return t("routine") + " " + event.name + " — " + event.status;
       case "digest": case "welcome": return event.title || t("report");
       case "investigation": return t("investigation") + " — " + (event.title || "");
-      case "approval": return t("approval") + ": " + (event.command || "");
+      case "approval": return t("approval") + ": " + visible(event.command).replace(/\n/g, " ⏎ ");
       case "insight": case "notice": case "login": return event.title || "";
       default: return event.type;
     }
@@ -1707,9 +1721,9 @@
       pending.forEach((item) => {
         const card = el("div", "confirm"), title = el("div", "title");
         title.appendChild(el("span", "tag warn", t("approval")));
-        title.appendChild(document.createTextNode(item.requested_by || ""));
+        title.appendChild(document.createTextNode(visible(item.requested_by)));
         card.appendChild(title);
-        card.appendChild(md("`" + (item.target || "local") + "`: `" + String(item.command || "").replace(/`/g, "'") + "`" + (item.reason ? "\n\n" + item.reason : "") + (item.plan ? "\n\n" + item.plan : "")));
+        card.appendChild(approvalBody(item));
         const actions = el("div", "actions"), yes = el("button", "btn yes", t("yes")), no = el("button", "btn no", t("no"));
         actions.appendChild(yes); actions.appendChild(no); card.appendChild(actions);
         const decide = async (decision) => {
