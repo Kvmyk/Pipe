@@ -32,7 +32,8 @@ import urllib.request
 OFFICIAL = {"ghcr.io/kvmyk/pipe": "PIPE_RELEASE_DIGEST",
             "ghcr.io/kvmyk/pipe-telegram": "PIPE_TELEGRAM_RELEASE_DIGEST"}
 
-IDENTITY = "https://github.com/Kvmyk/pipe/.github/workflows/release.yml@refs/tags/v{version}"
+# Wielkosc liter jak w certyfikacie: repozytorium nazywa sie "Kvmyk/Pipe" (obrazy w GHCR sa malymi literami).
+IDENTITY = "https://github.com/Kvmyk/Pipe/.github/workflows/release.yml@refs/tags/v{version}"
 ISSUER = "https://token.actions.githubusercontent.com"
 
 # Te same wartosci co w backend/Dockerfile i .github/workflows/release.yml (pilnuje tego test).

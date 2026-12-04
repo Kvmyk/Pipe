@@ -44,7 +44,7 @@ def test_verified_digest_reaches_compose(deployment):
     images.start(["compose", "-f", "base.yml"], ["agent"], True)
     verify = next(call for call in deployment if call[0] == "/bin/cosign")
     assert verify == ["/bin/cosign", "verify", "--certificate-identity",
-                      "https://github.com/Kvmyk/pipe/.github/workflows/release.yml@refs/tags/v1.2.3",
+                      "https://github.com/Kvmyk/Pipe/.github/workflows/release.yml@refs/tags/v1.2.3",
                       "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", REPO + "@" + DIGEST]
     assert deployment[-1][3:5] == ["-f", "-"]
     assert deployment[-2] == {"services": {"agent": {"image": REPO + "@" + DIGEST}}}
