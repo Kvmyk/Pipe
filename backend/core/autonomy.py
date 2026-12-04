@@ -72,7 +72,7 @@ def _why(kind: str) -> str:
 STARTUP_PATTERNS = (
     r"/\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_login|bash_logout)$",
     r"/\.ssh/(authorized_keys|config)$",
-    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git/",
+    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git(/|$)",
     r"/etc/cron", r"/var/spool/cron", r"/etc/profile\.d/", r"/etc/rc\.local$",
     r"/\.(profile|bashrc)\.d/", r"^/(root|home)/(?:[^/]+/)*\.[^/]+(?:/|$)",
 )
