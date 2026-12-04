@@ -333,3 +333,24 @@ def test_viewer_cannot_use_unapproved_read(mcp_data, monkeypatch):
     asyncio.run(collect())
     assert session.pending_confirmation is None
     assert session.messages[-1]["content"].startswith(("ODMOWA", "REFUSED"))
+
+
+# ─── 9. Audit log: bez sekretow, 0600 ───────────────────────────────────────
+
+def test_audit_log_redacts_and_is_private(tmp_path, monkeypatch):
+    import asyncio
+
+    from backend.core import audit
+
+    log = tmp_path / "audit.log"
+    monkeypatch.setattr(audit, "AUDIT_LOG_PATH", str(log))
+    asyncio.run(audit.log_blocked("cli", 'curl -H "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456" x; rm -rf /'))
+    asyncio.run(audit.log_safe("cli", "mysql --password=supersecretvalue -e 'select 1'", 0))
+    text = log.read_text()
+    assert "abcdefghijklmnop" not in text and "supersecretvalue" not in text
+    assert text.count("[ZREDAGOWANO") == 2 and "rm -rf /" in text
+    if os.name == "posix":
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        os.chmod(log, 0o644)
+        asyncio.run(audit.log_safe("cli", "ls", 0))
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
