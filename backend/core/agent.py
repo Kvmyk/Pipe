@@ -1,7 +1,7 @@
 """
 Agent -- petla LLM z tool calling do zarzadzania serwerami.
 
-Pipe v0.51.0
+Pipe v1.0.0
 
 Cykl jednej wiadomosci:
   1. Uzytkownik wysyla wiadomosc

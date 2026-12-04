@@ -146,4 +146,4 @@ Skala:
 
 Na koncu: krotka tabela "warstwa → stan" (klasyfikator, potwierdzenia, pamiec, kontener, transport,
 sekrety) i 3–5 najwazniejszych rekomendacji w kolejnosci wdrazania. Zapytaj, ktore poprawki
-wdrozyc — kazda wdrozona poprawka dostaje test regresyjny w `backend/tests/`, a potem `/ship`.
+wdrozyc — kazda wdrozona poprawka dostaje test regresyjny w `backend/tests/`, a potem `/release`.

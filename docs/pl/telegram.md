@@ -1,6 +1,6 @@
 # Telegram Bot -- Pipe
 
-Pipe v0.51.0
+Pipe v1.0.0
 
 Bot Telegram do zarządzania serwerem VPS przez agenta AI.
 

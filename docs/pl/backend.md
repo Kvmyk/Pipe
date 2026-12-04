@@ -1,6 +1,6 @@
 # Backend -- Pipe
 
-Pipe v0.51.0
+Pipe v1.0.0
 
 Backend agenta. Działa na serwerze (Docker, natywnie z systemd albo w Kubernetesie -- [deploy.md](./deploy.md))
 i wystawia lokalny Unix socket i port TCP 127.0.0.1:7379 dla klientów.

@@ -1,6 +1,6 @@
 # Quick start -- step by step
 
-Pipe v0.51.0
+Pipe v1.0.0
 
 ## Try it without a server
 

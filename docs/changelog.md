@@ -2,9 +2,9 @@
 
 Entries from v0.49.0 on are in English; older ones are in Polish.
 
-## Unreleased
+## v1.0.0 (2026-12-04)
 
-Security hardening before the official release. Six reviews went through the whole code: the command classifier,
+The first official release, with security hardening. Six reviews went through the whole code: the command classifier,
 autonomy, the server and its clients, memory and secrets, add-ons and the supply chain. Most of it is invisible, but
 some things now ask where they used to run, and a few setups need a small change.
 
