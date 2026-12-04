@@ -105,7 +105,7 @@ Grafany, Uptime Kuma i GitHuba i od razu bada ich przyczynę.
 
 **Stawia i pisze rzeczy sam.** Projekty trzyma w jednym katalogu na serwerze (`/root/pipe-workspace`). Tam klonuje
 repozytoria, pisze skrypty i uruchamia je bez pytania, ale zawsze w osobnym kontenerze bez dostępu do reszty
-serwera, więc na hoście nie przybywa Node.js ani Pythona. O zgodę pyta, zanim coś wystawi na stałe, i to wdrożenie
+serwera i do sieci (instalacja pakietów najpierw pyta), więc na hoście nie przybywa Node.js ani Pythona. O zgodę pyta, zanim coś wystawi na stałe, i to wdrożenie
 też da się cofnąć.
 
 **Oszczędza tokeny.** Alerty, podpowiedzi, raport poranny, `/status` i `/sprzataj` w ogóle nie używają modelu.
@@ -141,7 +141,7 @@ git clone https://github.com/Kvmyk/pipe && cd pipe
 sudo bash scripts/install-server.sh --lang pl
 ```
 
-Instalator pobiera gotowy obraz z ghcr.io, podpisany przy wydaniu (z `--build` zbuduje go na serwerze ze źródeł).
+Instalator pobiera gotowy obraz z ghcr.io, podpisany przy wydaniu, i sprawdza podpis, zanim go uruchomi (z `--build` zbuduje go na serwerze ze źródeł).
 Bez Dockera: `sudo bash scripts/install-server.sh --mode native --lang pl`.
 
 Możesz też wybrać „Bez modelu”: Pipe pilnuje serwera, wysyła alerty i raporty, działa jako bramka

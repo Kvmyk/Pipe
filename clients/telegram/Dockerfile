@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+# Baza przypieta po digescie indeksu wieloarchitekturowego; przy aktualizacji zmien w obu Dockerfile.
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 # /app/clients/telegram będzie naszym katalogiem domowym
 WORKDIR /app/clients/telegram
@@ -9,8 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Kopiuj same wymagania zeby skorzytac z cache warstwy dockera
-COPY clients/telegram/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY clients/telegram/requirements-lock.txt .
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-lock.txt
 
 # Skopiuj caly katalog telegram jako /app/clients/telegram
 COPY clients/telegram/ .

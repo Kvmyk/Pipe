@@ -14,13 +14,14 @@ import backend.server as server
 from backend.config import settings
 from backend.core import memory, watch
 from backend.core.events import Attachment, Progress
+from backend.core.session import ConfirmationPrompt
 
 
 class EventAgent:
     async def chat(self, session_id, message, interface="cli", **kwargs):
         yield Progress("worker web: start", source="worker:web")
         yield Attachment("mapa.png", "image/png", b"\x89PNGdane", caption="Mapa", source="flowchart LR", text="ascii")
-        yield "[POTWIERDZ] Operacja wymaga potwierdzenia: `rm x`"
+        yield ConfirmationPrompt("[POTWIERDZ] Operacja wymaga potwierdzenia: `rm x`", "0123456789abcdef")
 
     async def confirm(self, session_id, confirmed):
         yield "ok"
@@ -72,6 +73,7 @@ def test_event_frames(env):
     assert base64.b64decode(attachment["attachment"]["data"]) == b"\x89PNGdane"
     assert attachment["attachment"]["text"] == "ascii" and attachment["response"] == ""
     assert confirm["status"] == "confirm"
+    assert confirm["confirm_id"] == "0123456789abcdef"
     assert done["done"] is True
 
 

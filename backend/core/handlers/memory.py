@@ -6,7 +6,8 @@ albo jest ladowana na zadanie (skille), wiec jeden udany prompt injection
 moglby zapisac tam trwala instrukcje. Dlatego:
   - kazdy zapis jest zglaszany uzytkownikowi widocznym komunikatem (nie da sie
     zmienic pamieci po cichu),
-  - zapis/zastapienie skilla i pelne nadpisanie SERVER.md wymagaja potwierdzenia.
+  - zapis/zastapienie skilla i kazda zmiana SERVER.md (pelne nadpisanie i sekcja — sekcja moze dodac
+    wlasne naglowki, wiec to w praktyce pelny zapis) wymagaja potwierdzenia z widoczna roznica.
 Zapis nadal nie zmienia serwera, wiec reszta operacji idzie bez potwierdzenia.
 Kazdy zapis trafia do audit logu (sama sciezka, bez tresci).
 """
@@ -58,14 +59,32 @@ async def handle_server_md(
                                                                       "(SERVER.md does not exist yet)"))
             return
         if operation == "update_section":
-            section = args.get("section", "")
-            document = memory.update_section(memory.read_server_md(), section, args.get("content", ""))
-            memory.write_server_md(document)
-            await audit.log_file_write(session.interface, f"SERVER.md#{section.strip()}", 0)
-            yield _notice(tr(f"zaktualizowano sekcje '{section.strip()}' w SERVER.md",
-                             f"updated section '{section.strip()}' in SERVER.md"))
-            _reply(session, tool_call, tr(f"Zaktualizowano sekcje '{section.strip()}' w SERVER.md.",
-                                          f"Updated section '{section.strip()}' in SERVER.md."))
+            # SERVER.md trafia do promptu kazdej przyszlej rozmowy kazdego uzytkownika, a tresc sekcji moze dodac
+            # wlasne naglowki — to w praktyce pelny zapis. Ta sama zgoda z roznica co przy `write`.
+            section = str(args.get("section", "") or "")
+            body = str(args.get("content", "") or "")
+            current = memory.read_server_md()
+            document = memory.check_server_md(memory.update_section(current, section, body))   # walidacja bez zapisu
+            title = section.strip().lstrip("#").strip()
+            preview = _diff(current, document)
+
+            async def do_update(section=section, body=body, title=title, interface=session.interface) -> str:
+                # sekcja wstawiana w stan z chwili TAK — zmiana dokonana w miedzyczasie nie przepada
+                memory.write_server_md(memory.update_section(memory.read_server_md(), section, body))
+                await audit.log_file_write(interface, f"SERVER.md#{title}", 0)
+                return tr(f"Zaktualizowano sekcje '{title}' w SERVER.md.", f"Updated section '{title}' in SERVER.md.")
+
+            session.pending_confirmation = ConfirmationRequest(
+                tool_call_id=tool_call.id, tool_name="server_md",
+                command=tr(f"zmiana sekcji '{title}' w SERVER.md", f"changing section '{title}' in SERVER.md"),
+                classification="confirm", action=do_update,
+                plan=safety.Plan(local_files=[(str(memory.server_md_path()), tr("pamiec Pipe: SERVER.md",
+                                                                                "Pipe memory: SERVER.md"))]),
+            )
+            yield tr(f"[POTWIERDZ] Zmiana sekcji {as_code(title)} w SERVER.md (czytanym w kazdej rozmowie) wymaga "
+                     f"potwierdzenia.\n{preview}",
+                     f"[POTWIERDZ] Changing the section {as_code(title)} in SERVER.md (read in every conversation) "
+                     f"requires confirmation.\n{preview}")
             return
         if operation == "write":
             # Pelne nadpisanie SERVER.md (dolaczanego do kazdej rozmowy) wymaga potwierdzenia —

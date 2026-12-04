@@ -61,8 +61,7 @@ def load() -> dict[str, Any]:
 
 def _save(state: dict[str, Any]) -> None:
     path = store_path()
-    memory._write_atomic(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
-    os.chmod(path, 0o600)      # klucze API
+    memory._write_atomic(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)   # klucze API
 
 
 def _providers(env: Mapping[str, str]) -> dict[str, Provider]:

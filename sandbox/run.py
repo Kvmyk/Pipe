@@ -39,7 +39,7 @@ PASSED_ENV = ("LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL", "LLM_R
               "GROQ_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "PIPE_LANG", "WORKER_MODEL")
 MAX_CONFIRMATIONS = 12
 # Po --env-file (np. backend/.env z serwera) — ustawienia, ktore musza zostac takie jak w piaskownicy.
-SANDBOX_FIXED = ("PIPE_RUNTIME=native", "TCP_HOST=0.0.0.0", "TCP_PORT=7379", "AGENT_SOCKET=/run/pipe.sock",
+SANDBOX_FIXED = ("PIPE_RUNTIME=native", "TCP_HOST=0.0.0.0", "TCP_PORT=7379", "AGENT_SOCKET=/run/pipe/vps-agent.sock",
                  "DATA_DIR=/var/lib/pipe", "AUDIT_LOG_PATH=/var/lib/pipe/audit.log", "AGENT_TOKEN=",
                  "AGENT_VIEWER_TOKEN=", "PIPE_OBSERVE=0", "WEBHOOK_PORT=", "MCP_PORT=", "HOST_ROOT=", "HOST_PROC=")
 
@@ -131,7 +131,8 @@ def converse(port: int, prompt: str, lang: str) -> dict:
         if not any(f.get("status") == "confirm" for f in frames) or confirmations >= MAX_CONFIRMATIONS:
             break
         confirmations += 1
-        frames = asyncio.run(request(port, {"confirm": True, "session_id": session}))
+        confirm_id = next((f.get("confirm_id", "") for f in reversed(frames) if f.get("status") == "confirm"), "")
+        frames = asyncio.run(request(port, {"confirm": True, "session_id": session, "confirm_id": confirm_id}))
     return {"answer": texts[-1] if texts else "", "transcript": texts, "confirmations": confirmations}
 
 

@@ -33,6 +33,7 @@ COLLECT_TTL = 120                 # zatwierdzony token czeka na odbior przez str
 MAX_PENDING = 10
 IP_LIMIT = 5                      # prosb z jednego adresu ...
 IP_WINDOW = 600                   # ... na 10 minut
+GLOBAL_LIMIT = 20                 # prosb ze wszystkich adresow w IP_WINDOW — adres klienta bywa niepewny (proxy)
 DEVICE_IDLE_DAYS = 30
 TOUCH_EVERY = 3600
 PREFIX = "web-"
@@ -66,6 +67,7 @@ class Pairing:
 
 _pairings: dict[str, Pairing] = {}
 _by_ip: dict[str, list[float]] = {}
+_starts: list[float] = []                    # wszystkie prosby (GLOBAL_LIMIT)
 
 
 def _digest(value: str) -> str:
@@ -109,6 +111,7 @@ def _expire(now: float) -> None:
                 tokens.revoke(item.name)          # strona nie odebrala tokenu — nie zostawiamy go w tokens.json
         if now - item.created > 3600:
             del _pairings[item.id]
+    _starts[:] = [t for t in _starts if now - t < IP_WINDOW]
     for ip in list(_by_ip):
         _by_ip[ip] = [t for t in _by_ip[ip] if now - t < IP_WINDOW]
         if not _by_ip[ip]:
@@ -124,6 +127,9 @@ def start(user_agent: str, ip: str, now: float | None = None) -> tuple[Pairing, 
         if len(_by_ip.get(ip, [])) >= IP_LIMIT:
             raise AccessError(tr("Za duzo prob z tego adresu — sprobuj za kilka minut.",
                                  "Too many attempts from this address — try again in a few minutes."))
+        if len(_starts) >= GLOBAL_LIMIT:
+            raise AccessError(tr("Za duzo prob o dostep w ostatnich minutach — sprobuj pozniej.",
+                                 "Too many access attempts in the last few minutes — try again later."))
         if sum(1 for p in _pairings.values() if p.status == "pending") >= MAX_PENDING:
             raise AccessError(tr("Za duzo oczekujacych prosb o dostep — sprobuj za kilka minut.",
                                  "Too many pending access requests — try again in a few minutes."))
@@ -135,6 +141,7 @@ def start(user_agent: str, ip: str, now: float | None = None) -> tuple[Pairing, 
         pairing = Pairing(secrets.token_hex(6), code, _digest(secret), device_label(user_agent), ip, created=now)
         _pairings[pairing.id] = pairing
         _by_ip.setdefault(ip, []).append(now)
+        _starts.append(now)
     return pairing, secret
 
 
@@ -243,3 +250,4 @@ def reset() -> None:
     with _lock:
         _pairings.clear()
         _by_ip.clear()
+        _starts.clear()

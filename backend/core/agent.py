@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
+from weakref import WeakValueDictionary
 
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion
@@ -30,9 +32,9 @@ from backend.config import settings
 from backend.config.providers import NO_KEY_PLACEHOLDER, LLMConfig, chat_model_ids, model_available
 from backend.core import attachments as attachments_module, audit, executor, llm as llm_choice, memory, runtime, \
     sessions_store, toolsets, usage
-from backend.core.i18n import tr
+from backend.core.i18n import CONFIRM_PHRASES, tr
 from backend.core.events import Activity, Event, Progress
-from backend.core.session import ConfirmationRequest, Session
+from backend.core.session import ConfirmationPrompt, ConfirmationRequest, Session
 from backend.core.text import visible
 from backend.core.tools import TOOLS
 import backend.core.handlers as handlers_module
@@ -70,6 +72,7 @@ VIEWER_REFUSAL_EN = ("SYSTEM REFUSAL: the user has the viewer role (read-only). 
 # Operacje, ktore zmieniaja pamiec/rejestry Pipe bez potwierdzenia — dla viewera zablokowane z gory.
 VIEWER_WRITE_OPERATIONS: dict[str, frozenset[str] | None] = {
     "write_file": None,
+    "vibe": None,
     "server_md": frozenset({"update_section", "write"}),
     "directory": frozenset({"upsert", "remove", "scan"}),
     "skill_manage": frozenset({"save", "delete", "install"}),
@@ -146,6 +149,7 @@ class VPSAgent:
         self._injected = client is not None
         self._clients: dict[tuple[str, str], Any] = {}
         self._sessions: dict[str, Session] = {}
+        self._turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         from backend.core.vibe import VibeLearner
         self.vibe = VibeLearner(self)
 
@@ -158,6 +162,8 @@ class VPSAgent:
             self._sessions[session_id] = Session(session_id=session_id, interface=interface, owner=owner)
         session = self._sessions[session_id]
         session.role = role
+        if role == "viewer":
+            session.interface = interface
         return session
 
     def owns(self, session_id: str, owner: str) -> bool:
@@ -220,11 +226,13 @@ class VPSAgent:
     async def chat(self, session_id: str, user_message: str, interface: str = "cli", **kwargs: Any
                    ) -> AsyncGenerator[Event, None]:
         """Jak `_chat()`; po turze (takze przerwanej) sesja trafia na dysk — przetrwa restart backendu."""
-        try:
-            async for event in self._chat(session_id, user_message, interface, **kwargs):
-                yield event
-        finally:
-            self._persist(session_id)
+        async with self._turn_locks.setdefault(session_id, asyncio.Lock()):
+            try:
+                async with aclosing(self._chat(session_id, user_message, interface, **kwargs)) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                self._persist(session_id)
 
     async def _chat(
         self,
@@ -233,6 +241,7 @@ class VPSAgent:
         interface: str = "cli",
         *,
         generated: bool = False,
+        tainted: bool = False,
         owner: str = "",
         role: str = "admin",
         attachments: list[Any] | None = None,
@@ -242,7 +251,8 @@ class VPSAgent:
         Nie rzuca wyjatkow — bledy wracaja jako tekst [BLAD].
 
         `generated=True` — tresc zbudowal backend (skan, /status, skill), nie
-        uzytkownik; nie uczy VIBE. `attachments` — pliki z core/attachments.parse().
+        uzytkownik; nie uczy VIBE. `tainted=True` — backend przekazuje nieufna tresc.
+        `attachments` — pliki z core/attachments.parse().
         """
         if not self.llm_enabled():
             yield no_llm_message()
@@ -267,7 +277,8 @@ class VPSAgent:
 
         _repair_history(session)
         attachments_module.forget_images(session.messages)   # obraz idzie do modelu tylko w swojej turze
-        session.web_tainted = False      # uzytkownik widzial odpowiedz — YOLO wraca (core/handlers/web.py)
+        if tainted or not generated:
+            session.web_tainted = tainted
         message: dict[str, Any] = {"role": "user", "content": user_message}
         if built is not None:
             message["content"] = built.content
@@ -281,7 +292,8 @@ class VPSAgent:
         session.messages.append(message)
         toolsets.observe(session, user_message, _mcp_names())
         _trim_history(session)
-        self.vibe.observe(session)
+        if role == "admin":
+            self.vibe.observe(session)
 
         try:
             async for event in self.run_loop(session):
@@ -303,23 +315,31 @@ class VPSAgent:
             except Exception as retry_exc:
                 yield tr(f"[BLAD] Blad wykonania: {retry_exc}", f"[BLAD] Execution error: {retry_exc}")
 
-    async def confirm(self, session_id: str, confirmed: bool) -> AsyncGenerator[Event, None]:
+    async def confirm(self, session_id: str, confirmed: bool, *, confirm_id: str | None = None
+                      ) -> AsyncGenerator[Event, None]:
         """Jak `_confirm()`, z zapisem sesji na dysk po zakonczeniu."""
-        try:
-            async for event in self._confirm(session_id, confirmed):
-                yield event
-        finally:
-            self._persist(session_id)
+        async with self._turn_locks.setdefault(session_id, asyncio.Lock()):
+            try:
+                async with aclosing(self._confirm(session_id, confirmed, confirm_id)) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                self._persist(session_id)
 
-    async def _confirm(self, session_id: str, confirmed: bool) -> AsyncGenerator[Event, None]:
+    async def _confirm(self, session_id: str, confirmed: bool, confirm_id: str | None) -> AsyncGenerator[Event, None]:
         """Obsluguje TAK/NIE dla oczekujacej operacji i kontynuuje petle."""
         session = self._sessions.get(session_id)
-        if not session or not session.pending_confirmation:
+        pending = session.pending_confirmation if session else None
+        # None oznacza wewnetrzne wywolanie agenta. Transport zawsze przekazuje ID albo pusty napis.
+        if confirm_id is not None and (confirmed or confirm_id) and (pending is None or confirm_id != pending.confirm_id):
+            yield tr("[BLAD] Brakujacy lub nieaktualny identyfikator potwierdzenia. Otworz aktualny podglad.",
+                     "[BLAD] Missing or stale confirmation ID. Open the current preview.")
+            return
+        if pending is None:
             yield tr("[OSTRZEZENIE] Brak oczekujacej operacji do potwierdzenia.",
                      "[OSTRZEZENIE] There is no pending operation to confirm.")
             return
 
-        pending = session.pending_confirmation
         session.pending_confirmation = None
 
         if confirmed:
@@ -572,6 +592,10 @@ class VPSAgent:
         buffered: list[Event] = []
         try:
             async for event in handler(session, tool_call, args):
+                pending = session.pending_confirmation
+                if (pending is not None and pending.tool_call_id == tool_call.id and isinstance(event, str)
+                        and "[POTWIERDZ]" in event and any(phrase in event for phrase in CONFIRM_PHRASES)):
+                    event = ConfirmationPrompt(event, pending.confirm_id)
                 if viewer or observe:
                     buffered.append(event)   # nie pokazujemy pytania o TAK, ktorego i tak nie da sie zatwierdzic
                 elif yolo and isinstance(event, str) and "[POTWIERDZ]" in event:

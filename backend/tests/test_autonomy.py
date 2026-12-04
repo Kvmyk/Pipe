@@ -111,7 +111,7 @@ class TestRules:
         assert autonomy.command_reason("mv /var/log/app.log /var/log/app.log.1", CTX) == ""   # nic nie ginie
 
     @pytest.mark.parametrize("path,kind", [
-        ("/etc/nginx/conf.d/shop.conf", ""), ("/srv/app/config.yml", ""), ("/etc/hosts", ""),
+        ("/etc/nginx/conf.d/shop.conf", ""), ("/srv/app/config.yml", ""), ("/etc/hosts", "system"),
         ("/etc/ssh/sshd_config", "access"), ("/root/.ssh/authorized_keys", "access"), ("/etc/sudoers.d/x", "access"),
         ("/root/.bashrc", "startup"), ("/etc/systemd/system/x.service", "startup"), ("/etc/cron.d/x", "startup"),
         ("/etc/logrotate.d/nginx", "startup"), ("/etc/apt/sources.list.d/x.list", "system"), ("/usr/bin/x", "system"),

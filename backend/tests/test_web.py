@@ -4,6 +4,7 @@ i lokalny most HTTP (clients/webui/server.py).
 """
 
 import asyncio
+import gc
 import json
 import sys
 from pathlib import Path
@@ -258,6 +259,8 @@ class TestWebBridge:
         return int(head.split()[1]), head.decode("latin-1"), payload
 
     def _run(self, scenario, frames=()):
+        gc.collect()      # to samo dla gniazd zostawionych przez wczesniejsze testy: sprzatniete teraz, nie w trakcie
+
         async def go():
             received = []
             backend = await self._backend(received, list(frames))

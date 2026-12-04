@@ -11,7 +11,7 @@ do lokalnego portu TCP. Dzięki temu użytkownik nie musi ręcznie konfigurować
 Schemat połączenia:
     Laptop → SSH tunnel → Serwer
       CLI --------------------→ backend/server.py
-      :7379 (local TCP)       /tmp/vps-agent.sock (remote Unix)
+      :7379 (local TCP)       /run/pipe/vps-agent.sock (remote Unix)
 
 Użycie:
     python cli.py --host user@serwer.example.com
@@ -128,7 +128,7 @@ BRIDGE_MODE = False
 # ─── Stałe ───────────────────────────────────────────────────────────────────
 DEFAULT_SSH_PORT: int = 22
 DEFAULT_LOCAL_PORT: int = 7379           # lokalny port TCP dla tunelu SSH
-REMOTE_SOCKET: str = "/tmp/vps-agent.sock"  # socket na serwerze
+REMOTE_SOCKET: str = "/run/pipe/vps-agent.sock"  # socket na serwerze
 READ_LIMIT: int = 32 * 1024 * 1024       # ramki z diagramami (base64) sa duze
 DIAGRAMS_DIR: Path = Path(os.getenv("PIPE_DIAGRAMS_DIR", str(Path.home() / ".pipe" / "diagrams")))
 OPEN_IMAGES: bool = False                # ustawiane flaga --open
@@ -357,9 +357,12 @@ class RemoteClient:
             request["attachments"] = attachments
         return await self._send(request)
 
-    async def send_confirm(self, confirmed: bool) -> list[dict]:
-        """Wysyła potwierdzenie/odmowę."""
-        return await self._send({"confirm": confirmed, "session_id": self.session_id})
+    async def send_confirm(self, confirmed: bool, confirm_id: str = "") -> list[dict]:
+        """Wysyła potwierdzenie/odmowę. `confirm_id` z ramki prosby: TAK dotyczy tylko tej operacji."""
+        request = {"confirm": confirmed, "session_id": self.session_id}
+        if confirm_id:
+            request["confirm_id"] = confirm_id
+        return await self._send(request)
 
     async def send_command(self, command: str, **fields) -> list[dict]:
         """Zadanie {"command": ...} — lista w docs/protocol.md."""
@@ -430,7 +433,7 @@ class RemoteClient:
             if not raw:
                 raise EOFError("backend closed the connection")
             try:
-                response = json.loads(raw.decode("utf-8", errors="replace"))
+                response = _clean_frame(json.loads(raw.decode("utf-8", errors="replace")))
             except json.JSONDecodeError:
                 continue
             if response.get("attachment"):
@@ -510,6 +513,45 @@ def auth_hint(token_sent: bool) -> str:
         "The backend requires a token: pass it as [bold]--token <token>[/bold] or the [bold]AGENT_TOKEN[/bold] "
         "environment variable, or save it in [bold]~/.pipe/token[/bold] (works for [bold]pipe web[/bold] too). "
         "The token is AGENT_TOKEN in backend/.env on the server, e.g. [bold]grep AGENT_TOKEN ~/pipe/backend/.env[/bold]."))
+
+
+# ─── Tekst od backendu ────────────────────────────────────────────────────────
+
+# Znaki sterujace (ESC, OSC...), przelaczniki kierunku pisma i znaki zerowej szerokosci — jak backend/core/text.py.
+_HIDDEN_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def visible(text: str) -> str:
+    """Zamienia niewidoczne/sterujace znaki na zapis \\xNN (\\n i \\t zostaja)."""
+    return _HIDDEN_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+# W zwyklym tekscie znaki zerowej szerokosci zostaja (laczniki w emoji, pismo arabskie) — znika to, co steruje
+# terminalem (ESC, OSC 52 = zapis do schowka, CR) albo przestawia kierunek pisma.
+_TERMINAL_CHARS = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u202a-\\u202e\\u2066-\\u2069]")
+
+
+def clean(value, *, strict: bool = False):
+    """Wszystkie napisy w odpowiedzi backendu (odpowiedzi modelu, alerty z webhookow, dane) bezpieczne dla terminala."""
+    if isinstance(value, str):
+        if strict:
+            return visible(value)
+        return _TERMINAL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", value.replace("\r\n", "\n"))
+    if isinstance(value, list):
+        return [clean(item, strict=strict) for item in value]
+    if isinstance(value, dict):
+        return {clean(key, strict=strict): clean(item, strict=strict) for key, item in value.items()}
+    return value
+
+
+def _clean_frame(frame: dict) -> dict:
+    """Ramka protokolu przed jakimkolwiek wypisaniem; w potwierdzeniu nic niewidocznego, base64 zalacznika bez zmian."""
+    attachment = frame.get("attachment")
+    cleaned = clean({k: v for k, v in frame.items() if k != "attachment"}, strict=frame.get("status") == "confirm")
+    if isinstance(attachment, dict):
+        cleaned["attachment"] = {**clean({k: v for k, v in attachment.items() if k != "data"}),
+                                 "data": attachment.get("data", "")}
+    return cleaned
 
 
 # ─── Wyświetlanie ─────────────────────────────────────────────────────────────
@@ -628,6 +670,28 @@ def _code_span(raw: str) -> str:
     return raw
 
 
+_FENCE_OPEN = re.compile(r"^\s*(?P<fence>`{3,})\s*[\w+-]*\s*$")
+
+
+def _fuse_start(lines: list[str]) -> int:
+    """
+    Naglowek planu bezpiecznika: ostatni POZA blokami kodu (-1 = brak). "Safety fuse:" wewnatrz komendy albo
+    podgladu to ich tresc — inaczej linie komendy znikalyby z panelu i ladowaly w tabeli planu.
+    """
+    fence, found = "", -1
+    for index, line in enumerate(lines):
+        if fence:
+            if line.strip().startswith(fence):
+                fence = ""
+            continue
+        opened = _FENCE_OPEN.match(line)
+        if opened:
+            fence = opened["fence"]
+        elif FUSE_HEAD.match(line.strip()):
+            found = index
+    return found
+
+
 def _fuse_mark(key: str) -> tuple[str, str]:
     low = key.lower()
     if low.startswith(("jesli", "if ")):
@@ -647,7 +711,7 @@ def _confirmation(text: str) -> Panel:
     """
     lines = text.replace("[POTWIERDZ]", "", 1).strip().split("\n")
     head, rows = "", []
-    at = next((i for i, line in enumerate(lines) if FUSE_HEAD.match(line.strip())), -1)
+    at = _fuse_start(lines)
     if at >= 0:
         head = lines[at].strip().rstrip(":")
         end = at + 1
@@ -687,18 +751,36 @@ def _confirmation(text: str) -> Panel:
                  border_style="yellow", box=box.ROUNDED, padding=(1, 2, 0, 2))
 
 
+def _approval_panel(item: dict) -> Panel:
+    """Zgoda dla zewnetrznego agenta (MCP): komenda i powod to tekst od niego — doslownie, bez Markdowna."""
+    def field(name: str, default: str = "") -> str:
+        return visible(str(item.get(name) or default))
+
+    parts: list = [Text(f"{tr('Cel', 'Target')}: {field('target', 'local')}", style="dim"),
+                   Padding(Text.assemble(("$ ", "dim"), (field("command"), "bold"), overflow="fold"), (0, 0, 1, 2))]
+    if item.get("reason"):
+        parts.append(Text(tr("Powód (napisał go agent):", "Reason (written by the agent):"), style="dim"))
+        parts.append(Padding(Text(field("reason"), overflow="fold"), (0, 0, 1, 2)))
+    if item.get("plan"):
+        parts.append(Text(field("plan"), overflow="fold"))
+    title = f" {tr('Zgoda', 'Approval')} {field('id')} — agent {field('requested_by')} "
+    return Panel(Group(*parts), title=Text(title), title_align="left", border_style="yellow", box=box.ROUNDED,
+                 padding=(1, 2, 0, 2))
+
+
 def _print_response(text: str, status: str) -> None:
     """Wyświetla odpowiedź agenta w estetycznym formacie terminalowym."""
     text = text.strip()
     if not text:
         return
 
-    # Zamiana tagow statusowych na kolorowe oznaczenia Rich
-    # [SUKCES] usuniety -- nie wyswietlamy go
-    text = text.replace("[SUKCES]", "")
+    # potwierdzenie bez podmian w tresci: komenda ma byc pokazana znak w znak (znika tylko poczatkowy [POTWIERDZ])
     if status == "confirm":
         console.print(_confirmation(text))
         return
+    # Zamiana tagow statusowych na kolorowe oznaczenia Rich
+    # [SUKCES] usuniety -- nie wyswietlamy go
+    text = text.replace("[SUKCES]", "")
     text = text.replace("[BLAD]", tr("**BŁĄD:**", "**ERROR:**"))
     text = text.replace("[POTWIERDZ]", tr("**WYMAGA POTWIERDZENIA:**", "**NEEDS CONFIRMATION:**"))
     text = text.replace("[ODMOWA]", tr("**ODMOWA:**", "**REFUSED:**"))
@@ -712,7 +794,7 @@ async def _handle_responses(
     responses: list[dict],
     client: RemoteClient,
 ) -> bool:
-    needs_confirm = False
+    needs_confirm, confirm_id = False, ""
 
     for resp in responses:
         text = resp.get("response", "")
@@ -721,7 +803,7 @@ async def _handle_responses(
             continue
         _print_response(text, status)
         if status == "confirm":
-            needs_confirm = True
+            needs_confirm, confirm_id = True, str(resp.get("confirm_id") or "")
 
     if needs_confirm:
         console.print()
@@ -739,7 +821,7 @@ async def _handle_responses(
         else:
             console.print(tr("[dim]✕ Odrzucone — nic nie zmieniam.[/dim]", "[dim]✕ Rejected — I change nothing.[/dim]"))
 
-        confirm_responses = await client.send_confirm(confirmed)
+        confirm_responses = await client.send_confirm(confirmed, confirm_id)
         await _handle_responses(confirm_responses, client)
         return True
 
@@ -1848,10 +1930,7 @@ async def _handle_slash(user_input: str, client: "RemoteClient") -> bool:
         if not pending:
             console.print(tr("[dim]Nic nie czeka na zgodę.[/dim]", "[dim]Nothing is waiting for approval.[/dim]"))
         for item in pending:
-            console.print(Rule(f"[bold]{tr('Zgoda', 'Approval')} {escape(item['id'])}[/bold] — agent {escape(item['requested_by'])}"))
-            console.print(Markdown(f"{tr('Cel', 'Target')} `{item['target']}`: `{item['command']}`\n\n"
-                                   + (f"{tr('Powód', 'Reason')}: {item['reason']}\n\n" if item.get("reason") else "")
-                                   + (item.get("plan") or "")))
+            console.print(_approval_panel(item))
             try:
                 decision = Confirm.ask(tr("[yellow]Zatwierdzić?[/yellow]", "[yellow]Approve?[/yellow]"), default=False)
             except (KeyboardInterrupt, EOFError):

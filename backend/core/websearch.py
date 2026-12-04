@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import html as html_lib
+import http.client
 import ipaddress
 import json
 import re
@@ -135,8 +136,11 @@ def _public(address: str) -> bool:
 def check_public(url: str) -> None:
     """Host adresu musi wskazywac wylacznie na adresy publiczne (ochrona przed SSRF). Rzuca WebError."""
     parts = check_url(url)
-    host = parts.hostname or ""
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    _public_addresses(parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80))
+
+
+def _public_addresses(host: str, port: int) -> list[tuple]:
+    """Rozwiazanie nazwy + sprawdzenie, ze KAZDY adres jest publiczny. Zwraca wyniki getaddrinfo. Rzuca WebError."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError) as exc:
@@ -147,6 +151,47 @@ def check_public(url: str) -> None:
                           "internet (lokalne uslugi sprawdzaj przez network_info albo curl).",
                           f"{host} points to a private or local network — web_fetch reads only the public internet "
                           "(check local services with network_info or curl)."))
+    return infos
+
+
+def _connect_public(host: str, port: int, timeout: Any) -> socket.socket:
+    """
+    Polaczenie dokladnie z adresem, ktory wlasnie sprawdzilismy. Bez tego urllib rozwiazywal nazwe drugi raz
+    (DNS rebinding: pierwsza odpowiedz publiczna, druga 127.0.0.1 albo 169.254.169.254).
+    """
+    last: OSError | None = None
+    for family, kind, proto, _name, address in _public_addresses(host, port):
+        sock = socket.socket(family, kind, proto)
+        try:
+            if isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last = exc
+    raise last or OSError(f"cannot connect to {host}")
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _connect_public(self.host, self.port, self.timeout)
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        sock = _connect_public(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)    # SNI i certyfikat dla nazwy
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):  # noqa: ANN001
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):  # noqa: ANN001
+        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
 
 
 class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
@@ -159,7 +204,10 @@ class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(request: urllib.request.Request, timeout: float):
-    opener = urllib.request.build_opener(_CheckedRedirect())
+    # Bez proxy ze zmiennych srodowiska (adres celu sprawdzamy przy laczeniu) i z polaczeniami tylko do adresow
+    # publicznych sprawdzonych w chwili laczenia — takze po kazdym przekierowaniu.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PublicHTTPHandler(), _PublicHTTPSHandler(),
+                                         _CheckedRedirect())
     return opener.open(request, timeout=timeout)
 
 

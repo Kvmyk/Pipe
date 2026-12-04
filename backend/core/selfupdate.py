@@ -6,7 +6,7 @@ Agent w kontenerze nie moze sam przebudowac swojego kontenera: proces, ktory uru
 wykonuje KONTENER POMOCNICZY, uruchomiony z tego samego obrazu i odlaczony od agenta:
 
     docker run -d --name pipe-update-<czas> -v docker.sock -v <repo>:<repo> <obraz agenta>
-        sh -c 'sleep; git pull --ff-only; docker-compose -p <projekt> up -d --build <uslugi>'
+        sh -c 'sleep; git pull --ff-only; release_images.py: pobierz, sprawdz podpis, up -d <uslugi>'
 
 Repozytorium jest montowane pod TA SAMA sciezka co na hoscie — compose wylicza z niej sciezki
 woluminow, wiec musza byc sciezkami hosta. Projekt, katalog i uslugi bierzemy z etykiet compose
@@ -35,8 +35,11 @@ from pathlib import Path
 
 from backend.core import memory, reminders, runtime
 from backend.core.i18n import tr
+from backend.release_images import OFFICIAL
 from backend.version import VERSION
 
+# Weryfikator z DZIALAJACEGO obrazu (nie ze swiezo pobranego kodu); sprawdza podpis obrazu wydania cosign.
+VERIFIER = "/app/backend/release_images.py"
 # Samodzielny plik compose w obrazie (backend/Dockerfile). Celowo NIE jako wtyczka `docker compose`:
 # uruchomiony z wnetrza kontenera na projektach z /hostfs liczylby sciezki woluminow od /hostfs.
 COMPOSE_BIN = "/usr/local/libexec/pipe/docker-compose"
@@ -58,6 +61,7 @@ class Install:
     root: str                    # korzen repozytorium na hoscie
     config_files: list[str] = field(default_factory=list)
     services: list[str] = field(default_factory=list)
+    build_source: bool = False
 
 
 async def _run(*args: str, timeout: float = 30) -> tuple[str, int]:
@@ -120,9 +124,10 @@ async def locate() -> Install:
     listed, _ = await _run("docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}",
                            "--format", '{{.Label "com.docker.compose.service"}}')
     services = sorted({line.strip() for line in listed.splitlines() if line.strip()})
-    files = [f for f in labels.get("com.docker.compose.project.config_files", "").split(",") if f.strip()]
+    files = [f for f in labels.get("com.docker.compose.project.config_files", "").split(",") if f.strip()
+             and Path(f).name != "-"]
     return Install(image=str(info.get("Image") or (info.get("Config") or {}).get("Image") or ""), project=project,
-                   workdir=workdir, root=root, config_files=files,
+                   workdir=workdir, root=root, config_files=files, build_source=labels.get("io.pipe.build-source") == "1",
                    services=services or [labels.get("com.docker.compose.service", "vps-agent")])
 
 
@@ -156,19 +161,24 @@ async def status() -> str:
 
 
 def script(install: Install) -> str:
-    """Co wykona kontener pomocniczy. Wartosci pochodza z etykiet Dockera — kazda osobno cytowana."""
+    """
+    Co wykona kontener pomocniczy. Wartosci pochodza z etykiet Dockera — kazda osobno cytowana. Obraz wydania
+    z GHCR rusza tylko po sprawdzeniu podpisu (release_images.py); instalacja z `--build` buduje dalej ze zrodel.
+    """
     compose = [COMPOSE_BIN, "-p", install.project]
-    for path in install.config_files:
+    for path in install.config_files or ["docker-compose.yml"]:      # `-f -` wylacza domyslne szukanie pliku
         compose += ["-f", path]
     base = " ".join(shlex.quote(part) for part in compose)
     services = " ".join(shlex.quote(service) for service in install.services)
-    # Obraz wydania z GHCR (tag = VERSION po git pull, podpisany w CI); gdy go nie ma (wersja bez wydania,
-    # brak sieci do ghcr.io) — budowa lokalna jak dotad. PIPE_VERSION czyta docker-compose.yml.
+    deploy = f"python3 -I {VERIFIER} update {base} -- {services}"
+    if install.build_source:
+        overlay = json.dumps({"services": {"vps-agent": {"labels": {"io.pipe.build-source": "1"}}}})
+        deploy = f"printf '%s' {shlex.quote(overlay)} | {base} -f - up -d --build {services}"
     return (f"set -e; sleep {START_DELAY}; cd {shlex.quote(install.root)}; "
             "git -c safe.directory='*' pull --ff-only; "
             "export PIPE_VERSION=\"$(tr -d '[:space:]' < VERSION)\"; "
             f"cd {shlex.quote(install.workdir)}; "
-            f"{{ {base} pull --quiet {services} && {base} up -d {services}; }} || {base} up -d --build {services}; "
+            f"{deploy}; "
             "echo PIPE_UPDATE_OK")
 
 
@@ -196,6 +206,8 @@ async def start(install: Install, interface: str) -> str:
     remote, _ = await _run(*_git(install.root, "remote", "get-url", "origin"))
     if remote.startswith(("git@", "ssh://")) and Path(runtime.to_local("/root/.ssh")).is_dir():
         command += ["-v", "/root/.ssh:/root/.ssh:ro"]            # repozytorium po SSH — te same klucze co agent
+    for key in ("PIPE_SKIP_IMAGE_VERIFY", "PIPE_LANG", *OFFICIAL.values()):
+        command.extend(["-e", key])
     command += ["--entrypoint", "sh", install.image, "-c", script(install)]
     output, code = await _run(*command, timeout=120)
     if code != 0:

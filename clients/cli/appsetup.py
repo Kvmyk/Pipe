@@ -10,8 +10,9 @@ Dwie drogi, obie z tego komputera, bez pomocy uzytkownika w terminalu:
 
 Dane logowania zostaja w tym procesie: haslo sluzy tylko do tej jednej sesji SSH (i `sudo -S`), nie trafia na dysk,
 do backendu ani do modelu. Po hasle Pipe dopisuje na serwerze wlasny klucz (~/.pipe/keys) i kolejne polaczenia
-(tunel OpenSSH jak w `pipe --host`) ida juz kluczem. Klucz hosta: jak `StrictHostKeyChecking=accept-new` tunelu —
-nowy trafia do ~/.ssh/known_hosts (z odciskiem w postepie), zmieniony przerywa instalacje.
+(tunel OpenSSH jak w `pipe --host`) ida juz kluczem. Klucz hosta: przy hasle nieznany serwer dostaje haslo dopiero
+po zatwierdzeniu odcisku przez uzytkownika (pole `fingerprint`); przy kluczu jak `StrictHostKeyChecking=accept-new`
+tunelu. Zatwierdzony nowy klucz trafia do ~/.ssh/known_hosts, zmieniony przerywa instalacje.
 
 Zapis: ~/.pipe/app.json (0600) — rodzaj polaczenia, adres, sciezka klucza, token backendu serwera.
 """
@@ -51,6 +52,14 @@ Progress = Callable[[str], None]
 
 class SetupError(Exception):
     """Blad do pokazania uzytkownikowi (bez sladu stosu)."""
+
+
+class HostKeyUnconfirmed(SetupError):
+    """Nieznany klucz hosta przy logowaniu haslem: haslo nie wyszlo, potrzebna zgoda na odcisk `fingerprint`."""
+
+    def __init__(self, message: str, fingerprint: str) -> None:
+        super().__init__(message)
+        self.fingerprint = fingerprint
 
 
 def _tr(lang: str, pl: str, en: str) -> str:
@@ -317,13 +326,27 @@ def _fingerprint(key) -> str:
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
-def _accept_new_policy(progress: Progress, lang: str):
+def _accept_new_policy(progress: Progress, lang: str, *, password: bool = False, approved: str = ""):
+    """
+    `password` — logowanie haslem: nieznany serwer przechodzi tylko z odciskiem `approved` zatwierdzonym przez
+    uzytkownika. paramiko wola te polityke przed uwierzytelnieniem, wiec odmowa zatrzymuje haslo.
+    """
     import paramiko
 
     class AcceptNew(paramiko.MissingHostKeyPolicy):
-        """Nowy serwer: zapisz klucz (jak accept-new tunelu OpenSSH); zmieniony klucz paramiko odrzuca sam."""
+        """Nowy serwer: zapisz klucz (przy hasle po zgodzie na odcisk); zmieniony klucz paramiko odrzuca sam."""
 
         def missing_host_key(self, client, hostname, key):
+            if password and _fingerprint(key) != approved:
+                kind = {"ssh-ed25519": "ed25519", "ssh-rsa": "rsa"}.get(key.get_name(), "ecdsa")
+                check = f"ssh-keygen -lf /etc/ssh/ssh_host_{kind}_key.pub"
+                raise HostKeyUnconfirmed(_tr(
+                    lang, f"Nieznany serwer {hostname} — hasla jeszcze nie wyslalem. Odcisk klucza ({key.get_name()}): "
+                          f"{_fingerprint(key)}. Porownaj go z odciskiem w panelu dostawcy albo na konsoli serwera "
+                          f"({check}) i zatwierdz, jesli sie zgadza.",
+                    f"Unknown server {hostname} — I have not sent the password. Key fingerprint ({key.get_name()}): "
+                    f"{_fingerprint(key)}. Compare it with the one in your provider's panel or on the server console "
+                    f"({check}) and approve it if they match."), _fingerprint(key))
             progress(_tr(lang, f"Nowy serwer, odcisk klucza: {_fingerprint(key)}",
                          f"New server, key fingerprint: {_fingerprint(key)}"))
             path = _known_hosts()
@@ -405,12 +428,16 @@ def deploy_server(params: dict, progress: Progress, lang: str = "en") -> dict:
             client.load_system_host_keys(str(_known_hosts()))
         except (OSError, paramiko.SSHException):
             pass
-    client.set_missing_host_key_policy(_accept_new_policy(progress, lang))
+    client.set_missing_host_key_policy(_accept_new_policy(
+        progress, lang, password=bool(password), approved=str(params.get("fingerprint") or "").strip()))
     progress(_tr(lang, f"Lacze sie z {user}@{host}:{port}…", f"Connecting to {user}@{host}:{port}…"))
     try:
         client.connect(host, port=port, username=user, password=password or None, key_filename=key_file or None,
                        look_for_keys=not (password or key_file), allow_agent=not password, timeout=20,
                        banner_timeout=20, auth_timeout=30)
+    except HostKeyUnconfirmed:
+        client.close()
+        raise
     except paramiko.BadHostKeyException:
         raise SetupError(_tr(lang, "Klucz tego serwera jest inny niz zapamietany w ~/.ssh/known_hosts. Jesli serwer "
                                    "byl przeinstalowany, usun stary wpis (ssh-keygen -R adres) i sprobuj ponownie.",

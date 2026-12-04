@@ -5,7 +5,7 @@ Pipe v0.51.0
 ## Opis
 
 Backend nasłuchuje równocześnie na:
-1. Unix socket (`/tmp/vps-agent.sock`) -- dla klientów na tym samym serwerze (Telegram bot)
+1. Unix socket (`/run/pipe/vps-agent.sock`) -- dla klientów na tym samym serwerze (Telegram bot)
 2. TCP `127.0.0.1:7379` -- dla SSH tunnel z laptopa (CLI)
 
 Komunikacja odbywa się przez prosty protokół JSON lines (jedna linia JSON = jedna wiadomość).
@@ -36,10 +36,13 @@ mieć do 32 MiB (`READ_LIMIT` serwera).
 ```json
 {
   "confirm": true,
+  "confirm_id": "0123456789abcdef",
   "session_id": "uuid-per-uzytkownik",
   "token": "tajny-token"
 }
 ```
+
+Użyj `confirm_id` z podglądu, który zatwierdził użytkownik. Identyfikator jest jednorazowy i należy do jednej oczekującej operacji w danej sesji. Zgoda bez aktualnego identyfikatora zostaje odrzucona. Przy odmowie można pominąć identyfikator, jednak klient powinien go przesłać, żeby nie odrzucić nowszej operacji.
 
 ### Żądanie -- komenda klienta
 
@@ -276,7 +279,7 @@ oczekującej w cudzej sesji. Przy błędnym tokenie backend odpowiada:
 3. Serwer odpowiada jedna lub wieloma liniami JSON
 4. Ostatnia linia ma `"done": true`
 5. Jeśli `"status": "confirm"` -- klient pyta użytkownika o potwierdzenie
-6. Klient wysyła `{"confirm": true|false, "session_id": "..."}` 
+6. Klient wysyła `{"confirm": true|false, "session_id": "...", "confirm_id": "..."}` z identyfikatorem z ramki `confirm`
 7. Serwer kontynuuje przetwarzanie i wysyła kolejne odpowiedzi
 
 ## Implementacja w Pythonie
@@ -286,7 +289,7 @@ import asyncio
 import json
 
 async def chat_with_agent(message: str, session_id: str) -> list[dict]:
-    reader, writer = await asyncio.open_unix_connection("/tmp/vps-agent.sock", limit=32 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection("/run/pipe/vps-agent.sock", limit=32 * 1024 * 1024)
     
     request = {"message": message, "session_id": session_id, "interface": "my-client"}
     writer.write(json.dumps(request).encode() + b"\n")

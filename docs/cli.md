@@ -17,7 +17,7 @@ Your laptop
                         |
               server -- backend/server.py
                         |
-              /tmp/vps-agent.sock + 127.0.0.1:7379 (localhost only)
+              /run/pipe/vps-agent.sock + 127.0.0.1:7379 (localhost only)
 ```
 
 The CLI sets up the SSH tunnel by itself, there is nothing to do by hand.
@@ -96,7 +96,9 @@ pipe web --setup          # the wizard again: where Pipe should run
 
 Without `--host` and without a saved connection `pipe web` starts with a wizard: what you want to do (the simple or
 technical view) and where Pipe should run -- on this computer (Docker) or on your server (address and an SSH password
-or key; the page clones the repository and runs the installer itself). The password stays on this computer. The
+or key; the page clones the repository and runs the installer itself). The password stays on this computer.
+Before it sends a password to a server it doesn't know yet, the page shows the server's SSH key fingerprint and
+waits for your approval. The
 connection goes to `~/.pipe/app.json`, and from then on `pipe web` and `pipe` without `--host` connect on their own.
 Description: `docs/features.md` (Views).
 
@@ -156,7 +158,6 @@ Worker progress (`› web-1 $ uptime`) is printed live, before the agent answers
 | `VPS_SSH_PORT` | SSH port | `22` |
 | `VPS_SSH_KEY` | Path to the private key | default key |
 | `VPS_LOCAL_PORT` | Local tunnel port; when it is taken (a second CLI, an old tunnel), the CLI picks another free one | `7379` |
-| `VPS_REMOTE_SOCKET` | Socket on the server | `/tmp/vps-agent.sock` |
 | `PIPE_KUBE_NAMESPACE` | Same as `--kube` | -- |
 | `PIPE_KUBE_CONTEXT` | Same as `--kube-context` | current context |
 | `PIPE_DIAGRAMS_DIR` | Where diagrams are saved | `~/.pipe/diagrams` |

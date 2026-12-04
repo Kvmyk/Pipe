@@ -27,7 +27,7 @@ Funkcje:
 Konfiguracja w .env (clients/telegram/.env):
   TELEGRAM_BOT_TOKEN=your_bot_token
   TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
-  AGENT_SOCKET=/tmp/vps-agent.sock
+  AGENT_SOCKET=/run/pipe/vps-agent.sock
   TELEGRAM_ALERTS=1          # 0 = nie przesylaj alertow czuwania
   TELEGRAM_VIEWER_IDS=...    # tylko odczyt (wymaga AGENT_VIEWER_TOKEN, takze w backend/.env)
   AGENT_VIEWER_TOKEN=...
@@ -59,12 +59,15 @@ try:
         InlineKeyboardButton,
         InlineKeyboardMarkup,
         InputFile,
+        LinkPreviewOptions,
         ReplyKeyboardMarkup,
         Update,
     )
     from telegram.constants import ParseMode
     from telegram.ext import (
         Application,
+        ApplicationHandlerStop,
+        Defaults,
         CallbackQueryHandler,
         CommandHandler,
         ContextTypes,
@@ -81,6 +84,7 @@ from tg_format import (
     build_menu,
     collect_response_text,
     command_names,
+    confirm_id_of,
     feed_buttons,
     format_feed,
     format_feed_item,
@@ -139,7 +143,7 @@ ALLOWED_USER_IDS: set[int] = {
 VIEWER_USER_IDS: set[int] = {
     int(uid.strip()) for uid in os.getenv("TELEGRAM_VIEWER_IDS", "").split(",") if uid.strip().isdigit()
 } - ALLOWED_USER_IDS
-AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "/tmp/vps-agent.sock")
+AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "/run/pipe/vps-agent.sock")
 # Token autoryzacji backendu — musi byc zgodny z AGENT_TOKEN w backend/.env.
 # Pusty = backend nie wymaga tokenu.
 AGENT_TOKEN: str = os.getenv("AGENT_TOKEN", "")
@@ -204,8 +208,11 @@ class TelegramSocketClient:
             request["attachments"] = attachments      # [{name, mime, data(base64)}] — docs/protocol.md
         return self.stream(request)
 
-    def confirm(self, confirmed: bool) -> AsyncIterator[dict]:
-        return self.stream({"confirm": confirmed, "session_id": self.session_id})
+    def confirm(self, confirmed: bool, confirm_id: str = "") -> AsyncIterator[dict]:
+        request = {"confirm": confirmed, "session_id": self.session_id}
+        if confirm_id:
+            request["confirm_id"] = confirm_id          # TAK dotyczy tylko prosby spod tego przycisku
+        return self.stream(request)
 
     def command(self, command: str, **fields) -> AsyncIterator[dict]:
         return self.stream({"command": command, "session_id": self.session_id, "interface": self.interface, **fields})
@@ -223,13 +230,29 @@ class TelegramSocketClient:
 _clients: dict[int, TelegramSocketClient] = {}
 
 
+def _viewer_token() -> str:
+    """Token roli viewer; '' gdy go brak albo jest tym samym co AGENT_TOKEN (wtedy przegladajacy bylby adminem)."""
+    return AGENT_VIEWER_TOKEN if AGENT_VIEWER_TOKEN != AGENT_TOKEN else ""
+
+
+def _viewers() -> set[int]:
+    """
+    Przegladajacy dzialaja tylko z wlasnym tokenem: bez niego backend w trybie otwartym potraktowalby ich zadania
+    jak zadania administratora.
+    """
+    return VIEWER_USER_IDS if _viewer_token() else set()
+
+
 def get_client(user_id: int) -> TelegramSocketClient:
     """Zwraca istniejacy klient sesji lub tworzy nowy."""
+    if not _is_admin(user_id) and not _viewer_token():
+        raise PermissionError(tr("Brak AGENT_VIEWER_TOKEN — przegladajacy nie maja dostepu.",
+                                 "AGENT_VIEWER_TOKEN is missing — viewers have no access."))
     if user_id not in _clients:
         _clients[user_id] = TelegramSocketClient(
             socket_path=AGENT_SOCKET,
             session_id=str(user_id),
-            token=AGENT_TOKEN if _is_admin(user_id) else AGENT_VIEWER_TOKEN,
+            token=AGENT_TOKEN if _is_admin(user_id) else _viewer_token(),
         )
     return _clients[user_id]
 
@@ -240,7 +263,7 @@ def _is_allowed(user_id: int | None) -> bool:
     """Sprawdza czy user_id jest na whiteliscie (administratorzy albo przegladajacy)."""
     if not user_id:
         return False
-    return user_id in ALLOWED_USER_IDS or user_id in VIEWER_USER_IDS
+    return user_id in ALLOWED_USER_IDS or user_id in _viewers()
 
 
 def _is_admin(user_id: int | None) -> bool:
@@ -248,12 +271,13 @@ def _is_admin(user_id: int | None) -> bool:
     return bool(user_id) and user_id in ALLOWED_USER_IDS
 
 
-def _confirm_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    """Tworzy klawiature inline z przyciskami TAK/NIE."""
+def _confirm_keyboard(user_id: int, confirm_id: str = "") -> InlineKeyboardMarkup:
+    """Tworzy klawiature inline z przyciskami TAK/NIE: `confirm:yes|no:<user>:<confirm_id>` (do 64 bajtow)."""
+    suffix = f"{user_id}:{confirm_id}" if confirm_id else str(user_id)
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(tr("✅ TAK, wykonaj", "✅ YES, run it"), callback_data=f"confirm:yes:{user_id}"),
-            InlineKeyboardButton(tr("NIE", "NO"), callback_data=f"confirm:no:{user_id}"),
+            InlineKeyboardButton(tr("✅ TAK, wykonaj", "✅ YES, run it"), callback_data=f"confirm:yes:{suffix}"),
+            InlineKeyboardButton(tr("NIE", "NO"), callback_data=f"confirm:no:{suffix}"),
         ]
     ])
 
@@ -413,13 +437,41 @@ async def _consume(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: in
     text, needs_confirm = collect_response_text(responses)
     if text:
         # HTML Telegrama: resztki Markdowna -> tagi, komendy w backtickach doslownie
-        markup = _confirm_keyboard(user_id) if needs_confirm and _is_admin(user_id) else None
+        markup = _confirm_keyboard(user_id, confirm_id_of(responses)) if needs_confirm and _is_admin(user_id) else None
         await _send_html(bot, chat_id, to_telegram_html(text), markup)
+
+
+def _is_private(update: Update) -> bool:
+    """Tylko czat prywatny: w grupie odpowiedzi Pipe czytaliby tez ludzie spoza listy dozwolonych."""
+    chat = getattr(update, "effective_chat", None)
+    return chat is None or getattr(chat, "type", "private") == "private"
+
+
+async def _private_only(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Bramka przed wszystkimi handlerami (grupa -1): wiadomosci, komendy i przyciski spoza czatu prywatnego gina.
+    Przegladajacy bez AGENT_VIEWER_TOKEN dostaje wyjasnienie zamiast ciszy.
+    """
+    if _is_private(update):
+        user = update.effective_user
+        if not user or _is_admin(user.id) or user.id not in VIEWER_USER_IDS or _viewer_token():
+            return
+        if update.effective_message:
+            await update.effective_message.reply_text(tr(
+                "Konto tylko do odczytu jest wylaczone: ustaw AGENT_VIEWER_TOKEN (inny niz AGENT_TOKEN) w "
+                "clients/telegram/.env i backend/.env.",
+                "Read-only access is off: set AGENT_VIEWER_TOKEN (different from AGENT_TOKEN) in "
+                "clients/telegram/.env and backend/.env."))
+        raise ApplicationHandlerStop
+    if update.callback_query:
+        await update.callback_query.answer(tr("Pipe dziala tylko w czacie prywatnym.",
+                                              "Pipe works only in a private chat."), show_alert=True)
+    raise ApplicationHandlerStop
 
 
 async def _guard(update: Update) -> int | None:
     user = update.effective_user
-    return user.id if user and _is_allowed(user.id) else None
+    return user.id if user and _is_allowed(user.id) and _is_private(update) else None
 
 
 async def _backend_call(update: Update, context: ContextTypes.DEFAULT_TYPE, coro) -> None:
@@ -515,7 +567,7 @@ async def _view_changed(app: Application, value) -> None:
     if _view_state.get("view") == view and _view_state.get("chosen"):
         return
     _view_state.update(view=view, chosen=True)
-    for user_id in ALLOWED_USER_IDS | VIEWER_USER_IDS:
+    for user_id in ALLOWED_USER_IDS | _viewers():
         await refresh_menu(app.bot, user_id)
 
 
@@ -860,7 +912,7 @@ def _apply_language(value) -> None:
 async def _language_changed(app: Application, value) -> None:
     """Zdarzenie `language` z backendu (zmiana z dowolnego kanalu): komunikaty i menu '/' w nowym jezyku."""
     _apply_language(value)
-    for user_id in ALLOWED_USER_IDS | VIEWER_USER_IDS:
+    for user_id in ALLOWED_USER_IDS | _viewers():
         await refresh_menu(app.bot, user_id)
 
 
@@ -1173,7 +1225,7 @@ async def _handle_feed_callback(update: Update, context: ContextTypes.DEFAULT_TY
             text, needs_confirm = collect_response_text(frames)
             result = next((f.get("data") for f in reversed(frames) if isinstance(f.get("data"), dict)), None)
             if text:
-                markup = _confirm_keyboard(user.id) if needs_confirm and _is_admin(user.id) else None
+                markup = _confirm_keyboard(user.id, confirm_id_of(frames)) if needs_confirm and _is_admin(user.id) else None
                 await _send_html(context.bot, chat_id, to_telegram_html(text), markup)
             elif result and result.get("text"):
                 await _send_html(context.bot, chat_id, format_listing("", result["text"]))
@@ -1522,6 +1574,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     user = update.effective_user
     data = query.data or ""
 
+    if not _is_private(update):
+        await query.answer(tr("Pipe dziala tylko w czacie prywatnym.", "Pipe works only in a private chat."), show_alert=True)
+        return
     if data.startswith("undo:"):
         await _handle_undo_callback(update, context, data)
         return
@@ -1586,9 +1641,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     await query.answer()
-    # Format: "confirm:yes|no:user_id"
+    # Format: "confirm:yes|no:user_id:confirm_id" (bez confirm_id — przycisk sprzed aktualizacji, backend odmowi TAK)
     parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "confirm":
+    if len(parts) not in (3, 4) or parts[0] != "confirm":
         return
     try:
         requesting_user_id = int(parts[2])
@@ -1614,7 +1669,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
         await query.message.reply_text(verdict, parse_mode=ParseMode.HTML)
     await _backend_call(update, context, _run_and_reply(
-        context, query.message.chat_id, user.id, get_client(user.id).confirm(confirmed)))
+        context, query.message.chat_id, user.id, get_client(user.id).confirm(confirmed, "".join(parts[3:]))))
 
 
 # --- Komendy pamieci agenta ---
@@ -1723,7 +1778,7 @@ async def _broadcast(app: Application, event: dict) -> None:
                 print(f"[Pipe Telegram] Nie wyslano prosby o dostep do {user_id}: {exc}", flush=True)
         return
     if kind == "reminder":
-        for user_id in reminder_recipients(event, ALLOWED_USER_IDS, VIEWER_USER_IDS):
+        for user_id in reminder_recipients(event, ALLOWED_USER_IDS, _viewers()):
             try:
                 await _send_html(app.bot, user_id, format_reminder(event))
             except Exception as exc:
@@ -1743,7 +1798,7 @@ async def _broadcast(app: Application, event: dict) -> None:
         text = format_feed_item(event)
     else:
         return
-    for user_id in sorted(ALLOWED_USER_IDS | VIEWER_USER_IDS):
+    for user_id in sorted(ALLOWED_USER_IDS | _viewers()):
         if event.get("feed_id"):
             markup = _inline(feed_buttons(event, _is_admin(user_id)))       # przyciski zbudowane w backendzie
         else:
@@ -1890,15 +1945,20 @@ async def refresh_menu_after_update(update: Update, context: ContextTypes.DEFAUL
 
 
 async def _post_init(app: Application) -> None:
-    for user_id in ALLOWED_USER_IDS | VIEWER_USER_IDS:
+    for user_id in ALLOWED_USER_IDS | _viewers():
         await refresh_menu(app.bot, user_id)
-    if ALLOWED_USER_IDS or VIEWER_USER_IDS:
+    if ALLOWED_USER_IDS or _viewers():
         # Zawsze: TELEGRAM_ALERTS=0 wycisza tylko alerty czuwania, przypomnienia musza dochodzic.
         # Referencja w bot_data — zadanie bez referencji moze zostac usuniete przez garbage collector.
         app.bot_data["alerts_task"] = asyncio.create_task(alerts_loop(app), name="pipe-alerts")
 
 
 # --- Main ---
+
+def _defaults() -> Defaults:
+    """Bez podgladow linkow: Telegram pobiera adres sam, bez klikniecia — model po injekcji wyniosby w nim dane."""
+    return Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
+
 
 def main() -> None:
     """Punkt wejscia Telegram bota."""
@@ -1918,13 +1978,15 @@ def main() -> None:
     print(f"[Pipe Telegram] Dozwoleni uzytkownicy: {ALLOWED_USER_IDS}")
     if VIEWER_USER_IDS:
         print(f"[Pipe Telegram] Tylko odczyt: {VIEWER_USER_IDS}"
-              + ("" if AGENT_VIEWER_TOKEN else " — UWAGA: brak AGENT_VIEWER_TOKEN, backend ich odrzuci"))
+              + ("" if _viewer_token() else " — UWAGA: brak AGENT_VIEWER_TOKEN (innego niz AGENT_TOKEN), nie maja dostepu"))
     print(f"[Pipe Telegram] Backend socket: {AGENT_SOCKET}")
     print(f"[Pipe Telegram] Alerty czuwania: {'tak' if ALERTS_ENABLED else 'nie (TELEGRAM_ALERTS=0; przypomnienia i zgody dochodza)'}")
 
     # concurrent_updates: dluga operacja (workery) jednego uzytkownika nie blokuje innych
-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).concurrent_updates(True).build()
+    app = (Application.builder().token(BOT_TOKEN).defaults(_defaults()).post_init(_post_init)
+           .concurrent_updates(True).build())
 
+    app.add_handler(TypeHandler(Update, _private_only), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     for polish, handler in (("nowosci", cmd_nowosci), ("projekty", cmd_projekty), ("powiadomienia", cmd_powiadomienia),

@@ -17,7 +17,7 @@ Twoj laptop
                         |
               serwer -- backend/server.py
                         |
-              /tmp/vps-agent.sock + 127.0.0.1:7379 (tylko localhost)
+              /run/pipe/vps-agent.sock + 127.0.0.1:7379 (tylko localhost)
 ```
 
 CLI automatycznie zestawia tunel SSH -- nie musisz nic robić ręcznie.
@@ -96,7 +96,9 @@ pipe web --setup          # kreator od nowa: gdzie ma dzialac Pipe
 
 Bez `--host` i bez zapisanego połączenia `pipe web` zaczyna od kreatora: co chcesz robić (widok prosty albo
 techniczny) i gdzie ma działać Pipe -- na tym komputerze (Docker) albo na Twoim serwerze (adres i hasło albo klucz SSH;
-strona sama klonuje repozytorium i uruchamia instalator). Hasło zostaje na tym komputerze. Połączenie trafia do
+strona sama klonuje repozytorium i uruchamia instalator). Hasło zostaje na tym komputerze.
+Zanim wyśle hasło do serwera, którego jeszcze nie zna, strona pokazuje odcisk klucza SSH serwera i czeka na Twoją
+zgodę. Połączenie trafia do
 `~/.pipe/app.json` i od tej pory `pipe web` oraz `pipe` bez `--host` łącza się same. Opis: `docs/features.md`
 (Widoki).
 
@@ -155,7 +157,6 @@ Postęp workerów (`› web-1 $ uptime`) jest wypisywany na bieżąco, zanim age
 | `VPS_SSH_PORT` | Port SSH | `22` |
 | `VPS_SSH_KEY` | Ścieżka do klucza prywatnego | domyślny klucz |
 | `VPS_LOCAL_PORT` | Lokalny port tunelu; gdy jest zajęty (drugie otwarte CLI, stary tunel), CLI bierze inny wolny | `7379` |
-| `VPS_REMOTE_SOCKET` | Socket na serwerze | `/tmp/vps-agent.sock` |
 | `PIPE_KUBE_NAMESPACE` | Jak `--kube` | -- |
 | `PIPE_KUBE_CONTEXT` | Jak `--kube-context` | bieżący kontekst |
 | `PIPE_DIAGRAMS_DIR` | Gdzie zapisywać diagramy | `~/.pipe/diagrams` |

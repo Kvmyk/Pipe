@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shlex
 import shutil
 from typing import Any, AsyncGenerator
@@ -13,6 +14,7 @@ from typing import Any, AsyncGenerator
 from backend.core import executor, hostinfo, runtime
 from backend.core.events import Event
 from backend.core.handlers.common import reply, run_classified
+from backend.core import security
 from backend.core.security import classify_command, resolve_local, validate_workspace_access
 from backend.core.session import Session
 from backend.core.i18n import tr
@@ -133,6 +135,44 @@ async def handle_system_stats(
     yield  # noqa: unreachable — wymagane, by funkcja byla async generatorem
 
 
+_HOST_TARGET = re.compile(r"^[A-Za-z0-9._:\[\]%-]+$")
+
+
+async def _own_domains() -> set[str]:
+    """Domeny obslugiwane przez ten serwer (sprawdzenie wlasnej strony nie wynosi danych). Blad = pusty zbior."""
+    from backend.core import checks
+
+    try:
+        return {d.lower() for d in await asyncio.wait_for(checks.discover_domains(), 10)}
+    except Exception:
+        return set()
+
+
+async def _target_refusal(check_type: str, target: str) -> str:
+    """
+    Powod odmowy dla celu ping/curl/dns ('' — mozna). Cel nie moze byc opcja programu ani zawierac bialych znakow,
+    a host musi byc lokalny albo nalezec do tego serwera: nazwa `<dane>.evil.com` albo adres obcej strony to kanal
+    wynoszenia danych (ta sama zasada co curl w execute_command, ktory o obcy host pyta).
+    """
+    if target.startswith("-") or any(c.isspace() for c in target) or not target.isprintable():
+        return tr(f"Blad: nieprawidlowy cel {target!r} — podaj nazwe hosta, adres IP albo URL (bez opcji i spacji).",
+                  f"Error: invalid target {target!r} — give a host name, an IP address or a URL (no options or spaces).")
+    outside = tr("Cel jest poza tym serwerem — bez zgody uzytkownika tu go nie sprawdze. Uzyj execute_command "
+                 "(np. curl albo ping), Pipe zapyta uzytkownika.",
+                 "The target is outside this server — I will not check it here without the user's approval. Use "
+                 "execute_command (e.g. curl or ping), Pipe will ask the user.")
+    if check_type == "curl":
+        if security._check_curl(["curl", target]) == "safe":
+            return ""
+        return "" if security._check_curl(["curl", target], also_local=await _own_domains()) == "safe" else outside
+    if not _HOST_TARGET.match(target):
+        return tr(f"Blad: nieprawidlowy cel {target!r} — podaj nazwe hosta albo adres IP.",
+                  f"Error: invalid target {target!r} — give a host name or an IP address.")
+    if security._target_local(target) or target.lower().rstrip(".") in await _own_domains():
+        return ""
+    return outside
+
+
 def cpu_lines(proc: str) -> int:
     return min(hostinfo.cpu_count(proc) + 1, 17)
 
@@ -163,12 +203,15 @@ async def handle_network_info(
         elif check_type in ("ping", "curl", "dns"):
             if not target:
                 result = tr(f"Błąd: {check_type} wymaga parametru target", f"Error: {check_type} requires the target parameter")
+            elif refusal := await _target_refusal(check_type, target):
+                result = refusal
             else:
                 quoted = shlex.quote(target)
+                # `--` / `--url`: cel nigdy nie jest opcja programu (np. `-K plik` = konfiguracja curl z upload-file)
                 cmd = {
-                    "ping": f"ping -c 3 -W 2 {quoted}",
-                    "curl": f"curl -sS -o /dev/null -m 10 -w 'HTTP %{{http_code}} w %{{time_total}}s\\n' {quoted}",
-                    "dns": f"getent ahosts {quoted}",
+                    "ping": f"ping -c 3 -W 2 -- {quoted}",
+                    "curl": f"curl -sS -o /dev/null -m 10 -w 'HTTP %{{http_code}} w %{{time_total}}s\\n' --url {quoted}",
+                    "dns": f"getent ahosts -- {quoted}",
                 }[check_type]
                 stdout, stderr, exit_code = await executor.execute(cmd)
                 result = f"[{check_type.upper()}] {cmd}\n{stdout}{stderr}"

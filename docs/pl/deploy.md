@@ -25,18 +25,32 @@ sudo bash scripts/install-server.sh --lang pl
 Skrypt instaluje Dockera z repozytorium dystrybucji (apt, dnf, apk, pacman, zypper), uruchamia kreator
 providera LLM i uruchamia kontenery. Bot Telegram startuje, gdy istnieje `clients/telegram/.env`.
 
-Obraz pochodzi z wydania: `ghcr.io/kvmyk/pipe:<wersja z pliku VERSION>` (amd64 i arm64, podpisany cosign w CI,
-polecenie weryfikacji jest w notatkach wydania na GitHubie). Gdy takiego obrazu nie ma (wersja bez wydania, brak
-dostępu do ghcr.io) albo podasz `--build`, obraz jest budowany na serwerze ze źródeł. `/aktualizuj` robi to samo.
+Obraz pochodzi z wydania: `ghcr.io/kvmyk/pipe:<wersja z pliku VERSION>` (amd64 i arm64, podpisany cosign w CI).
+Instalator sprawdza podpis, zanim cokolwiek uruchomi: musi pochodzić z workflow wydania na tagu wydania, wystawiony
+przez OIDC GitHuba, a kontener startuje ze zweryfikowanego digestu, nie z tagu. Bez cosign na serwerze skrypt pobiera
+przypiętą wersję i sprawdza jej SHA-256. Zły podpis przerywa instalację. Gdy takiego obrazu nie ma (wersja bez
+wydania, brak dostępu do ghcr.io) albo podasz `--build`, obraz jest budowany na serwerze ze źródeł. `/aktualizuj`
+robi to samo.
+
+| Zmienna | Co robi |
+|---------|---------|
+| `PIPE_SKIP_IMAGE_VERIFY=1` | pomija sprawdzanie podpisu (np. mirror bez podpisów) |
+| `PIPE_RELEASE_DIGEST`, `PIPE_TELEGRAM_RELEASE_DIGEST` | `sha256:...` obrazu backendu / bota sprawdzony samodzielnie; używany zamiast cosign |
 
 Ręcznie: `python3 -m backend.configure && cd backend && PIPE_VERSION=$(cat ../VERSION) docker compose up -d`
 (bez `PIPE_VERSION`: `docker compose up -d --build` buduje lokalnie obraz z tagiem `local`).
 
 Montowania (`backend/docker-compose.yml`): host `/` -> `/hostfs:ro`, `/root` -> `/hostfs/root` (rw),
-`/proc` -> `/hostproc:ro`, `docker.sock`, `/root/.ssh:ro` (git, cele ssh), opcjonalnie `/root/.kube:ro`
-(cele-klastry). Port 7379 jest publikowany **tylko na 127.0.0.1** -- dostęp przez tunel SSH; 7380 (webhooki,
+`/proc` -> `/hostproc:ro`, `docker.sock`, `/root/.ssh:ro` (git, cele ssh), `/run/pipe` (socket dla bota Telegram
+i strony `/web`, tylko root, 0700), opcjonalnie `/root/.kube:ro` (cele-klastry). Port 7379 jest publikowany **tylko na 127.0.0.1** -- dostęp przez tunel SSH; 7380 (webhooki,
 działa po ustawieniu `WEBHOOK_PORT` i `WEBHOOK_TOKEN`) -- też tylko na 127.0.0.1. Cały `backend/.env` trafia do
 kontenera (`env_file`), więc każde ustawienie z `backend/.env.example` działa bez edycji compose.
+
+Katalog `/run/pipe` zastępuje dawne montowanie `/tmp:/tmp`: we wspólnym `/tmp` każdy lokalny użytkownik mógł założyć
+katalog na socket przed Pipe i przejąć jego ruch. Pliki `.env` bota Telegram z `AGENT_SOCKET=/tmp/vps-agent.sock`
+działają w Dockerze dalej, bo compose ustawia nową ścieżkę dla obu usług. Przy `/web wlacz` w trybie mikr.us
+`WEB_TRUSTED_PROXIES` (lista CIDR po przecinku) wskazuje sieci proxy, którym Pipe wierzy w `X-Forwarded-For`;
+domyślnie pusta, więc liczy się adres połączenia.
 
 `--profile observe` instaluje Pipe w trybie obserwacji: dodaje `backend/docker-compose.observe.yml` (bez
 `docker.sock`, Docker tylko do odczytu przez proxy, `/root` tylko do odczytu, bez uprawnień jądra) i ustawia
@@ -120,8 +134,11 @@ docker buildx build --platform linux/amd64,linux/arm64 -t REJESTR/pipe-telegram:
     -f clients/telegram/Dockerfile --push .
 ```
 
-Argumenty obrazu backendu: `INSTALL_KUBECTL=1` (domyślnie; `0` zmniejsza obraz), `KUBECTL_VERSION=stable`,
-`DOCKER_VERSION`. Obraz backendu buduje się z korzenia repozytorium (zawiera też stronę `pipe web` dla `/web wlacz`);
+Argumenty obrazu backendu: `INSTALL_KUBECTL=1` (domyślnie; `0` zmniejsza obraz). Wersje klienta Dockera, compose,
+cosign i kubectl są przypięte w `backend/Dockerfile` razem z ich SHA-256 (`KUBECTL_VERSION` i
+`KUBECTL_SHA256_AMD64`/`_ARM64`, podobnie dla pozostałych), a obraz bazowy po digeście; zmiana wersji oznacza też
+zmianę sum kontrolnych. Zależności Pythona instalują się z plików lock z sumami (`backend/requirements-lock.txt`,
+`clients/telegram/requirements-lock.txt`). Obraz backendu buduje się z korzenia repozytorium (zawiera też stronę `pipe web` dla `/web wlacz`);
 `backend/Dockerfile.dockerignore` wpuszcza do niego tylko `backend/` i `clients/webui/`, bez `.env`, `data/` i testów.
 
 ## Aktualizacja

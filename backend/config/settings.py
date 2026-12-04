@@ -50,7 +50,14 @@ AGENT_VIEWER_TOKEN: str = os.getenv("AGENT_VIEWER_TOKEN", "")
 AUDIT_LOG_PATH: str = os.getenv("AUDIT_LOG_PATH", "/app/audit.log")
 
 # ─── Socket ─────────────────────────────────────────────────────────────────
-AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "/tmp/vps-agent.sock")
+# Domyslnie /run/pipe (root, 0700) — nie w /tmp, gdzie kazdy lokalny uzytkownik moze zalozyc plik albo katalog
+# przed Pipe (core/sockdir.py). Bez roota (uruchomienie deweloperskie) prywatny katalog w XDG_RUNTIME_DIR albo /tmp.
+def _default_socket() -> str:
+    from backend.core.sockdir import default_dir
+    return f"{default_dir()}/vps-agent.sock"
+
+
+AGENT_SOCKET: str = os.getenv("AGENT_SOCKET", "") or _default_socket()
 
 # TCP — nasłuchiwanie w wewnątrz kontenera (powinno być 0.0.0.0 by Docker mógł sproxy'ować z hosta)
 TCP_HOST: str = os.getenv("TCP_HOST", "0.0.0.0")

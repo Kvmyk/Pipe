@@ -5,7 +5,7 @@ Pipe v0.51.0
 ## Overview
 
 The backend listens on both at once:
-1. A Unix socket (`/tmp/vps-agent.sock`) -- for clients on the same server (the Telegram bot)
+1. A Unix socket (`/run/pipe/vps-agent.sock`) -- for clients on the same server (the Telegram bot)
 2. TCP `127.0.0.1:7379` -- for an SSH tunnel from a laptop (CLI)
 
 Communication uses a simple JSON lines protocol (one JSON line = one message).
@@ -36,10 +36,13 @@ line can be up to 32 MiB (the server's `READ_LIMIT`).
 ```json
 {
   "confirm": true,
+  "confirm_id": "0123456789abcdef",
   "session_id": "uuid-per-user",
   "token": "secret-token"
 }
 ```
+
+Use the `confirm_id` from the exact preview the user approved. Each ID is single-use and belongs to one pending operation in that session. An approval with a missing or stale ID is rejected. A rejection may omit the ID, but clients should include it to avoid dismissing a newer operation.
 
 ### Request -- client command
 
@@ -274,7 +277,7 @@ can't approve an operation pending in someone else's session. With a wrong token
 3. The server answers with one or more JSON lines
 4. The last line has `"done": true`
 5. If `"status": "confirm"`, the client asks the user for confirmation
-6. The client sends `{"confirm": true|false, "session_id": "..."}`
+6. The client sends `{"confirm": true|false, "session_id": "...", "confirm_id": "..."}` using the ID from the `confirm` frame
 7. The server continues processing and sends further responses
 
 ## Python implementation
@@ -284,7 +287,7 @@ import asyncio
 import json
 
 async def chat_with_agent(message: str, session_id: str) -> list[dict]:
-    reader, writer = await asyncio.open_unix_connection("/tmp/vps-agent.sock", limit=32 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection("/run/pipe/vps-agent.sock", limit=32 * 1024 * 1024)
 
     request = {"message": message, "session_id": session_id, "interface": "my-client"}
     writer.write(json.dumps(request).encode() + b"\n")

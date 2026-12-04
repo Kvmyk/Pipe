@@ -821,10 +821,15 @@ async def run_stream(config: Config, project: Project, plan: RunPlan, *, interfa
 
 # ─── Piaskownica ────────────────────────────────────────────────────────────
 
-def sandbox_argv(config: Config, project: Project, command: str, image: str, name: str) -> list[str]:
-    """`docker run` jednorazowego kontenera: tylko katalog projektu, bez uprawnien i bez docker.sock."""
+def sandbox_argv(config: Config, project: Project, command: str, image: str, name: str,
+                 network: bool = False) -> list[str]:
+    """
+    `docker run` jednorazowego kontenera: tylko katalog projektu, bez uprawnien i bez docker.sock. Domyslnie bez
+    sieci (`--network none`) — komenda wybrana przez model nie wyniesie danych ani nie siegnie metadanych chmury;
+    siec (`network=True`, np. instalacja zaleznosci) tylko po zgodzie uzytkownika (handlers/projects.py).
+    """
     return ["docker", "run", "--rm", "--init", "--name", name, "--label", f"pipe.sandbox={project.name}",
-            "--network", "bridge", "--cap-drop", "ALL",
+            "--network", "bridge" if network else "none", "--cap-drop", "ALL",
             "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "SETUID",
             "--cap-add", "SETGID", "--security-opt", "no-new-privileges", "--pids-limit", str(config.pids),
             "--memory", config.memory, "--memory-swap", config.memory, *hostinfo.cpu_args(config.cpus),
@@ -842,17 +847,17 @@ def exec_image(project: Project, image: str = "") -> str:
 
 
 async def sandbox_exec(config: Config, project: Project, command: str, *, image: str = "",
-                       timeout: int | None = None) -> tuple[str, int]:
+                       timeout: int | None = None, network: bool = False) -> tuple[str, int]:
     """Komenda w piaskownicy projektu. Wynik po redakcji sekretow i przycieciu (koncowka)."""
     command = (command or "").strip()
     if not command:
         raise ProjectError(tr("Pusta komenda.", "Empty command."))
     chosen = exec_image(project, image)
     name = f"pipe-sbx-{project.name[:24]}-{secrets.token_hex(3)}"
-    output, code = await _run(sandbox_argv(config, project, command, chosen, name),
+    output, code = await _run(sandbox_argv(config, project, command, chosen, name, network),
                               timeout=timeout or config.exec_timeout, kill_container=name)
     if hostinfo.cpu_limit_rejected(output, code):
-        output, code = await _run(sandbox_argv(config, project, command, chosen, name),
+        output, code = await _run(sandbox_argv(config, project, command, chosen, name, network),
                                   timeout=timeout or config.exec_timeout, kill_container=name)
     return _tail(memory.redact_secrets(output)[0]), code
 

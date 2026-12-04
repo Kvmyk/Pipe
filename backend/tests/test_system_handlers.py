@@ -125,8 +125,11 @@ class TestNetworkInfo:
             return "", "", 0
 
         monkeypatch.setattr(system.executor, "execute", fake_execute)
-        run(system.handle_network_info, {"check_type": "dns", "target": "x; rm -rf /"})
-        assert seen == ["getent ahosts 'x; rm -rf /'"]
+        # cel ze spacja albo srednikiem jest odrzucany, zanim cokolwiek sie wykona; poprawny idzie po `--`
+        _, session = run(system.handle_network_info, {"check_type": "dns", "target": "x; rm -rf /"})
+        assert seen == [] and "nieprawidlowy cel" in session.messages[0]["content"]
+        run(system.handle_network_info, {"check_type": "dns", "target": "localhost"})
+        assert seen == ["getent ahosts -- localhost"]
 
     def test_missing_target(self):
         _, session = run(system.handle_network_info, {"check_type": "ping"})

@@ -111,13 +111,13 @@ class Notifier:
     """
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue] = set()
+        self._subscribers: dict[asyncio.Queue, Any] = {}
         self.history: list[dict[str, Any]] = []
         self.on_publish: Any = None
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, accepts=None) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=200)
-        self._subscribers.add(queue)
+        self._subscribers[queue] = accepts
         return queue
 
     def missed(self, since: Any) -> list[dict[str, Any]]:
@@ -129,11 +129,14 @@ class Notifier:
         return [event for event in self.history if float(event.get("ts") or 0) > since]
 
     def unsubscribe(self, queue: asyncio.Queue) -> None:
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)
 
     @property
     def subscribers(self) -> int:
         return len(self._subscribers)
+
+    def has_subscriber(self, event: dict[str, Any]) -> bool:
+        return any(accepts is None or accepts(event) for accepts in self._subscribers.values())
 
     def publish(self, event: dict[str, Any], *, transient: bool = False) -> None:
         """`transient` — zdarzenie techniczne (np. zmiana jezyka): trafia do klientow, ale nie do historii."""
@@ -145,7 +148,9 @@ class Notifier:
                 print(tr(f"[Czuwanie] Skrzynka: {exc}", f"[Watcher] Inbox: {exc}"), flush=True)
         if not transient:
             self.history = (self.history + [event])[-MAX_HISTORY:]
-        for queue in list(self._subscribers):
+        for queue, accepts in self._subscribers.items():
+            if accepts is not None and not accepts(event):
+                continue
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
@@ -460,7 +465,7 @@ class Watcher:
         except Exception:
             pass
         parent = Session(session_id=("hook:" if external else "auto:") + alert.key,
-                         interface="webhook" if external else "auto-investigate", learns_vibe=False)
+                         interface="webhook" if external else "auto-investigate", learns_vibe=False, web_tainted=True)
         try:
             result = await asyncio.wait_for(workers.run_worker(self.agent, parent, "zbadaj", target, task),
                                             timeout=settings.WORKER_TIMEOUT)
@@ -927,17 +932,19 @@ class Watcher:
             except Exception as exc:
                 report = tr(f"Blad: {exc}", f"Error: {exc}")
             reminder.report = report
-            published = bool(self.notifier.subscribers)
+            event = reminder.to_event()
+            published = self.notifier.has_subscriber(event)
             if published:
-                self.notifier.publish(reminder.to_event())
+                self.notifier.publish(event)
             if not published or reminders.for_cli(reminder):   # nikt nie slucha albo czeka jeszcze CLI
                 reminder.fired, reminder.published = True, published
                 reminders._save(reminders.load_reminders() + [reminder])
             return
-        if not self.notifier.subscribers:
+        event = reminder.to_event()
+        if not self.notifier.has_subscriber(event):
             reminders.mark_fired(reminder.id)
             return
-        self.notifier.publish(reminder.to_event())
+        self.notifier.publish(event)
         if reminders.for_cli(reminder):             # subskrybenci dostali; CLI odbierze samo (claim)
             reminders.mark_fired(reminder.id, published=True)
         else:
@@ -948,11 +955,14 @@ class Watcher:
         from backend.core import reminders
 
         for reminder in reminders.waiting():
+            event = reminder.to_event()
+            if not self.notifier.has_subscriber(event):
+                continue
             if reminders.for_cli(reminder):
                 reminders.mark_fired(reminder.id, reminder.report, published=True)
             else:
                 reminders.remove(reminder.id)
-            self.notifier.publish(reminder.to_event())
+            self.notifier.publish(event)
 
     async def _reminder_loop(self) -> None:
         from backend.core import reminders

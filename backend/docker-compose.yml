@@ -15,8 +15,9 @@ services:
       - ./.env:/app/.env:ro
       # Dane utrwalane (np. audit log)
       - ./data:/app/data
-      # Unix socket — wspólny z hostem i innymi kontenerami (Telegram bot)
-      - /tmp:/tmp
+      # Unix socket (bot Telegrama) i gniazdo /web dla Caddy — /run/pipe na hoscie (root, 0700), nie wspolny /tmp,
+      # w ktorym kazdy lokalny uzytkownik moze podmienic katalog przed Pipe (backend/core/sockdir.py)
+      - /run/pipe:/run/pipe
       # Caly system plikow VPS (read-only) — agent moze nawigowac i czytac wszystko
       - /:/hostfs:ro
       # Katalog domowy — zapis dozwolony (overlay na ro mount powyzej)
@@ -72,7 +73,7 @@ services:
       - REDACT_SECRETS
       - CONFIRMED_COMMAND_TIMEOUT
       - AUDIT_LOG_PATH=/app/data/audit.log
-      - AGENT_SOCKET=/tmp/vps-agent.sock
+      - AGENT_SOCKET=/run/pipe/vps-agent.sock
       - TCP_HOST=0.0.0.0
       - TCP_PORT=7379
       - WEBHOOK_HOST=0.0.0.0
@@ -90,11 +91,13 @@ services:
     volumes:
       # Podpinamy zmienne środowiskowe do zarządzania tokenem
       - ../clients/telegram/.env:/app/clients/telegram/.env:ro
-      # Wspólny socket plikowy do gadania z vps-agentem
-      - /tmp:/tmp
+      # Wspolny katalog gniazda backendu (root, 0700) — bot dziala jako root
+      - /run/pipe:/run/pipe
       - /etc/localtime:/etc/localtime:ro
     environment:
       - AGENT_TOKEN
+      # nadpisuje stare AGENT_SOCKET=/tmp/... z clients/telegram/.env (bot czyta .env bez override)
+      - AGENT_SOCKET=/run/pipe/vps-agent.sock
       - TZ
       - PIPE_LANG
       # 0 = bot nie przesyla alertow czuwania ani raportow rutyn

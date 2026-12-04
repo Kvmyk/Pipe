@@ -26,18 +26,31 @@ The script installs Docker from the distribution's repository (apt, dnf, apk, pa
 wizard and starts the containers. The Telegram bot starts when `clients/telegram/.env` exists.
 
 The image comes from a release: `ghcr.io/kvmyk/pipe:<version from the VERSION file>` (amd64 and arm64, signed with
-cosign in CI; the verification command is in the GitHub release notes). When there is no such image (a version without
-a release, no access to ghcr.io) or you pass `--build`, the image is built on the server from source. `/update` does
-the same.
+cosign in CI). The installer checks the signature before it starts anything: it must come from the release workflow
+on the release tag, issued by GitHub's OIDC, and the container runs the verified digest, not the tag. Without cosign
+on the server the script downloads a pinned version and checks its SHA-256. A bad signature stops the install. When
+there is no such image (a version without a release, no access to ghcr.io) or you pass `--build`, the image is built
+on the server from source. `/update` does the same.
+
+| Variable | What it does |
+|----------|--------------|
+| `PIPE_SKIP_IMAGE_VERIFY=1` | skips the signature check (for example a mirror without signatures) |
+| `PIPE_RELEASE_DIGEST`, `PIPE_TELEGRAM_RELEASE_DIGEST` | `sha256:...` of the backend / bot image you checked yourself; used instead of cosign |
 
 By hand: `python3 -m backend.configure && cd backend && PIPE_VERSION=$(cat ../VERSION) docker compose up -d`
 (without `PIPE_VERSION`: `docker compose up -d --build` builds a local image tagged `local`).
 
 Mounts (`backend/docker-compose.yml`): host `/` -> `/hostfs:ro`, `/root` -> `/hostfs/root` (rw),
-`/proc` -> `/hostproc:ro`, `docker.sock`, `/root/.ssh:ro` (git, ssh targets), optionally `/root/.kube:ro`
-(cluster targets). Port 7379 is published **only on 127.0.0.1**, access goes through an SSH tunnel; 7380 (webhooks,
+`/proc` -> `/hostproc:ro`, `docker.sock`, `/root/.ssh:ro` (git, ssh targets), `/run/pipe` (the socket for the
+Telegram bot and the `/web` page, root only, 0700), optionally `/root/.kube:ro` (cluster targets). Port 7379 is published **only on 127.0.0.1**, access goes through an SSH tunnel; 7380 (webhooks,
 active once `WEBHOOK_PORT` and `WEBHOOK_TOKEN` are set) is also only on 127.0.0.1. The whole `backend/.env` reaches the
 container (`env_file`), so every setting from `backend/.env.example` works without editing compose.
+
+The `/run/pipe` directory replaces the old `/tmp:/tmp` mount: the shared `/tmp` let any local user create the socket
+directory before Pipe and take over its traffic. Telegram `.env` files with `AGENT_SOCKET=/tmp/vps-agent.sock` keep
+working in Docker, because compose sets the new path for both services. With `/web on` in mikr.us mode,
+`WEB_TRUSTED_PROXIES` (a comma-separated CIDR list) names the proxy networks whose `X-Forwarded-For` Pipe believes;
+empty by default, so the connecting address is used.
 
 `--profile observe` installs Pipe in observe mode: it adds `backend/docker-compose.observe.yml` (no `docker.sock`,
 read-only Docker through a proxy, read-only `/root`, no kernel capabilities) and sets `PIPE_OBSERVE=1`. Pipe watches
@@ -121,8 +134,11 @@ docker buildx build --platform linux/amd64,linux/arm64 -t REGISTRY/pipe-telegram
     -f clients/telegram/Dockerfile --push .
 ```
 
-Backend image arguments: `INSTALL_KUBECTL=1` (default; `0` makes the image smaller), `KUBECTL_VERSION=stable`,
-`DOCKER_VERSION`. The backend image is built from the repository root (it also holds the `pipe web` page for
+Backend image arguments: `INSTALL_KUBECTL=1` (default; `0` makes the image smaller). The Docker CLI, compose,
+cosign and kubectl versions are pinned in `backend/Dockerfile` together with their SHA-256 (`KUBECTL_VERSION` and
+`KUBECTL_SHA256_AMD64`/`_ARM64`, likewise for the others), and the base image is pinned by digest; changing a version
+means changing its checksums too. Python dependencies are installed from hashed lock files
+(`backend/requirements-lock.txt`, `clients/telegram/requirements-lock.txt`). The backend image is built from the repository root (it also holds the `pipe web` page for
 `/web on`); `backend/Dockerfile.dockerignore` lets in only `backend/` and `clients/webui/`, without `.env`, `data/`
 and tests.
 

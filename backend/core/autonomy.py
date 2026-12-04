@@ -72,13 +72,13 @@ def _why(kind: str) -> str:
 STARTUP_PATTERNS = (
     r"/\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_login|bash_logout)$",
     r"/\.ssh/(authorized_keys|config)$",
-    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git/hooks/",
+    r"/\.config/systemd/", r"/etc/systemd/", r"/\.gitconfig$", r"/\.git(/|$)",
     r"/etc/cron", r"/var/spool/cron", r"/etc/profile\.d/", r"/etc/rc\.local$",
-    r"/\.(profile|bashrc)\.d/",
+    r"/\.(profile|bashrc)\.d/", r"^/(root|home)/(?:[^/]+/)*\.[^/]+(?:/|$)",
 )
 _STARTUP = [re.compile(p) for p in STARTUP_PATTERNS + (
     r"^/etc/(init\.d|rc\d?\.d|update-motd\.d|logrotate\.d)/", r"^/etc/logrotate\.conf$", r"^/etc/(profile|bash\.bashrc|environment)$",
-    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/", r"/\.git/",
+    r"^/etc/zsh/", r"^/lib/systemd/", r"^/usr/lib/systemd/",
 )]
 _ACCESS = [re.compile(p) for p in (
     r"/\.ssh(/|$)", r"^/etc/ssh/", r"^/etc/sudoers", r"^/etc/pam\.d/", r"^/etc/security/",
@@ -86,15 +86,19 @@ _ACCESS = [re.compile(p) for p in (
     r"^/etc/hosts\.(allow|deny)$", r"^/etc/polkit", r"^/etc/letsencrypt/", r"^/etc/ssl/private/",
 )]
 _SYSTEM = [re.compile(p) for p in (
-    r"^/(usr|bin|sbin|lib|lib32|lib64|libx32|boot|proc|sys|dev)(/|$)", r"^/etc/ld\.so\.", r"^/etc/(fstab|crypttab)$",
+    r"^/(run|usr|bin|sbin|lib|lib32|lib64|libx32|boot|proc|sys|dev)(/|$)", r"^/etc/ld\.so\.", r"^/etc/(fstab|crypttab)$",
     r"^/etc/default/grub", r"^/etc/(modprobe\.d|modules|udev|sysctl)", r"^/etc/apt/", r"^/etc/yum\.repos\.d/",
-    r"^/etc/apk/", r"^/etc/docker/", r"^/var/lib/docker/", r"^/etc/(containerd|systemd-networkd|netplan|network)/",
+    r"^/etc/apk/", r"^/etc/docker/", r"^/var/lib/(docker|dpkg|apt|rpm|systemd|polkit-1)/", r"^/etc/(containerd|systemd-networkd|netplan|network)/",
 )]
 # Pliki kodu: zapis to wykonanie (skrypt CGI/PHP w katalogu strony, skrypt uruchamiany przez usluge).
 _CODE = re.compile(r"(\.(php\d?|phtml|phar|jsp|jspx|aspx?|cgi|fcgi|pl|py|rb|sh|bash|zsh|js|mjs|cjs|ts|lua|so)"
                    r"|/\.htaccess|/\.user\.ini)$", re.IGNORECASE)
 # Sekrety (tez do zapisu: .env aplikacji i Pipe trzyma klucze, adres providera LLM, tokeny)
-_SECRET = re.compile(r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/tokens\.json$|/llm_keys\.json$")
+_SECRET = re.compile(
+    r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|/(tokens|mcp_secrets|llm_keys)\.json$"
+    r"|/\.(git-credentials|pgpass|netrc)$|/\.(aws/credentials|docker/config\.json|kube/config)$"
+    r"|/k3s/(server/(node-)?token|agent/token)$"
+)
 # Opcje `docker run`/`create` dajace kontenerowi hosta (osobny powod pytania, mocniejszy niz "kod")
 _RISKY_CONTAINER = re.compile(r"privileged|docker\.sock|--cap-add|--security-opt|--device|--(pid|ipc|userns|network)[= ]host"
                               r"|[\"'\s-]/:/", re.IGNORECASE)
@@ -125,6 +129,10 @@ _TOP_DIRS = {"/", "/etc", "/var", "/home", "/root", "/opt", "/srv", "/tmp", "/va
              "/run"}
 
 
+def is_secret_path(path: str) -> bool:
+    return bool(_SECRET.search(path))
+
+
 def path_reason(host_path: str, ctx: Context | None = None, content: str | None = None) -> str:
     """Dlaczego zmiana pliku (sciezka hosta) czeka na TAK ('' — rutyna)."""
     path = os.path.normpath(host_path or "/")
@@ -134,13 +142,13 @@ def path_reason(host_path: str, ctx: Context | None = None, content: str | None 
     if any(path == p or path.startswith(p.rstrip("/") + "/") for p in protected if p) \
             or re.search(r"(^|/)backend/data(/|$)", path):
         return _why("pipe")
-    if _SECRET.search(path):
+    if is_secret_path(path):
         return _why("secret")
     if any(p.search(path) for p in _ACCESS):
         return _why("access")
     if any(p.search(path) for p in _STARTUP):
         return _why("startup")
-    if any(p.search(path) for p in _SYSTEM):
+    if any(p.search(path) for p in _SYSTEM) or (path.startswith("/etc/") and not _WEB_CONF.match(path)):
         return _why("system")
     if _CODE.search(path) or _CONTAINER_DEF.search(path):
         return _why("code")
@@ -312,7 +320,7 @@ def _segment_reason(segment: str, ctx: Context, command: str = "", programs: lis
     if program == "crontab":
         return _why("startup")
     if program in ("systemctl", "service"):
-        return _systemctl(tokens)
+        return _systemctl(tokens, ctx)
     if program in ("docker", "docker-compose"):
         return _docker(tokens, segment, ctx)
     if program in _PACKAGE_ROUTINE or program == "aptitude":
@@ -342,7 +350,47 @@ def _segment_reason(segment: str, ctx: Context, command: str = "", programs: lis
     return _why("unknown")
 
 
-def _systemctl(tokens: list[str]) -> str:
+_UNIT_DIRS = ("/etc/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def _untrusted_unit(unit: str) -> bool:
+    suffixes = (".service", ".socket", ".target", ".device", ".mount", ".automount", ".swap",
+                ".timer", ".path", ".slice", ".scope")
+    name = unit if unit.endswith(suffixes) else unit + ".service"
+    names = [name]
+    if "@" in name:
+        names.append(name.split("@", 1)[0] + "@." + name.rsplit(".", 1)[-1])
+    for filename in names:
+        for directory in (*_UNIT_DIRS, "/run/systemd/system", "/run/systemd/transient",
+                          "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late"):
+            local = runtime.to_local(os.path.join(directory, filename))
+            if os.path.lexists(local):
+                try:
+                    resolved = runtime.to_host(security.resolve_local(local))
+                except (OSError, ValueError, RuntimeError):
+                    return True
+                if directory not in _UNIT_DIRS or os.path.dirname(resolved) not in _UNIT_DIRS:
+                    return True
+            # Drop-in (`<unit>.d/*.conf`) to tez ExecStart: dowiazanie poza katalogi systemd = obca definicja
+            dropins = runtime.to_local(os.path.join(directory, filename + ".d"))
+            if os.path.isdir(dropins):
+                if directory not in _UNIT_DIRS:
+                    return True
+                try:
+                    entries = os.listdir(dropins)
+                except OSError:
+                    return True
+                for entry in entries:
+                    try:
+                        resolved = runtime.to_host(security.resolve_local(os.path.join(dropins, entry)))
+                    except (OSError, ValueError, RuntimeError):
+                        return True
+                    if not any(resolved.startswith(d + "/") for d in _UNIT_DIRS):
+                        return True
+    return False
+
+
+def _systemctl(tokens: list[str], ctx: Context) -> str:
     program = os.path.basename(tokens[0])
     positional = [t for t in tokens[1:] if not t.startswith("-")]
     if program == "service":
@@ -353,9 +401,11 @@ def _systemctl(tokens: list[str]) -> str:
         if not positional:
             return _why("unknown")
         action, units = positional[0], positional[1:]
-    if action not in _SYSTEMCTL_ROUTINE or any(t in ("--global", "--runtime", "--force", "-f") for t in tokens):
+    if action not in _SYSTEMCTL_ROUTINE or any(t.startswith("-") and t not in ("--now", "--no-block", "--quiet", "-q", "--no-pager") for t in tokens):
         return _why("system")
     for unit in units:
+        if "/" in unit or (not ctx.remote and _untrusted_unit(unit)):
+            return _why("system")
         if any(c in unit for c in "*?[") or "@" in unit and unit.split("@", 1)[0].lower() in ("getty", "serial-getty"):
             return _why("outage")
         base = unit.lower().removesuffix(".service")
@@ -381,6 +431,11 @@ def _docker(tokens: list[str], segment: str, ctx: Context) -> str:
     compose = program == "docker-compose" or tokens[1:2] == ["compose"]
     if compose:
         args = tokens[1:] if program == "docker-compose" else tokens[2:]
+        if os.environ.get("COMPOSE_FILE") or any(
+            t.startswith("-f") or t.split("=", 1)[0] in ("--file", "--project-directory", "--env-file")
+            for t in args
+        ):
+            return _why("code")
         sub, flags, rest = "", [], []
         i = 0
         while i < len(args):
@@ -547,6 +602,44 @@ def _files(program: str, tokens: list[str], segment: str, ctx: Context, command:
     args = tokens[1:]
     if ctx.remote:
         return _why("remote")
+    if program == "install":
+        for i, arg in enumerate(args):
+            if arg in ("-m", "--mode"):
+                mode = args[i + 1] if i + 1 < len(args) else ""
+            elif arg.startswith(("-m", "--mode=")):
+                mode = arg[2:] if arg.startswith("-m") else arg.partition("=")[2]
+            elif arg.startswith("-") and arg not in ("-D", "-d", "--"):
+                return _why("unknown")
+            else:
+                continue
+            if not re.fullmatch(r"0?[0-7]{3}", mode) or _chmod_reason(mode):
+                return _why("access")
+    if program == "cp":
+        if any(arg.startswith("-") and arg not in ("--", "-f", "-v", "-i", "-n") for arg in args):
+            return _why("access")
+        for source in _positional(args)[:-1]:
+            try:
+                if os.stat(runtime.to_local(_host(source, ctx))).st_mode & 0o6000:
+                    return _why("access")
+            except OSError:
+                pass
+    if program == "ln":
+        operands = _positional(args)
+        if len(operands) != 2 or any(a.startswith("-") and a not in ("-s", "--symbolic", "--") for a in args):
+            return _why("access")
+        source, dest = operands
+        dest = _host(dest, ctx)
+        if "-s" in args or "--symbolic" in args:
+            parent = dest if os.path.isdir(runtime.to_local(dest)) else os.path.dirname(dest)
+            source = os.path.join(parent, source)
+        source = _host(source, ctx)
+        try:
+            resolved = runtime.to_host(security.resolve_local(runtime.to_local(source)))
+        except (OSError, RuntimeError, ValueError):
+            return _why("access")
+        why = path_reason(source, ctx) or path_reason(resolved, ctx)
+        if why:
+            return why
     if program == "rm" and any(a.startswith("-") and not a.startswith("--") and "r" in a.lower() or a == "--recursive"
                                for a in args):
         return _why("delete")

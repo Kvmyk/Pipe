@@ -38,9 +38,12 @@ Kolejność:
 ### SAFE -- rozpoznane odczyty
 
 Pliki i tekst (`cat`, `grep`, `ls`, `find`, `du`, `df`, `jq`...), system (`ps`, `free`, `uptime`,
-`systemctl status`, `journalctl`), sieć (`ss`, `ip addr`, `ping`, `dig`, `curl` GET), Docker
+`systemctl status`, `journalctl`), sieć (`ss`, `ip` w formach show/list/get, `ping`, `dig`, `traceroute`,
+`getent` i `openssl s_client` do adresów lokalnych, `curl` GET do lokalnych hostów), Docker
 (`ps`, `logs`, `inspect`, `stats`, `compose ps/logs/config/top`, `exec` z rozpoznanym odczytem w środku -- także
-`sh -c '...'`), Git (`status`, `log`, `diff`, `show`, listowanie galezi/tagow), Kubernetes (`get`, `describe`, `logs`,
+`sh -c '...'`), Git (`status`, `log`, `diff`, `show`, listowanie gałęzi/tagów; Pipe uruchamia je z
+`-c core.fsmonitor=false` i podobnymi nadpisaniami oraz `--no-ext-diff`/`--no-textconv`, więc konfiguracja
+repozytorium nie uruchomi programu), Kubernetes (`get`, `describe`, `logs`,
 `top`, `rollout status`), Helm (`list`, `status`, `get`), `dmesg` (bez czyszczenia), `sed` bez `-i` i bez komend
 `e`/`w`, `awk` bez `system()`, potoków, `getline`, `print > plik` i `ENVIRON`.
 
@@ -48,18 +51,30 @@ Argumenty, które zmieniają stan, są sprawdzane osobno:
 
 | Komenda | Wymaga potwierdzenia, gdy... |
 |---------|------------------------------|
-| `git` | podkomenda nie jest odczytem, flaga uruchamiająca program (`-c core.pager=`, `--upload-pack`, `--receive-pack`, `--exec`, `-O`/`--open-files-in-pager`) albo pisząca do pliku (`-o`/`--output`), `branch -D`, `branch nowa`, `tag v1`, `remote add`, `config` bez `--get/--list` |
+| `git` | podkomenda nie jest odczytem, flaga uruchamiająca program (`-c core.pager=`, `--upload-pack`, `--receive-pack`, `--exec`, `-O`/`--open-files-in-pager`, `--textconv`) albo pisząca do pliku (`-o`/`--output`), `--git-dir`/`--work-tree`, zewnętrzny adres, `branch -D`, `branch nowa`, `tag v1`, `remote add`, `config` bez `--get/--list` |
 | `find` | `-exec`, `-execdir`, `-ok`, `-delete`, `-fprint` |
-| `curl` | `-o/-O`, `-T`, `-d/--data`, `-F`, `--json`, `-D`, `--trace*`, `-X`/`--request` (także `--request=`, `-X<METODA>`) inne niż GET/HEAD, **albo host inny niż localhost/prywatny** (eksfiltracja) -- także proxy (`-x`, `--proxy`, `--socks5`), `--resolve`/`--connect-to` i adres zapisany jedna liczba (`http://134744072/`) |
+| `curl` | `-o/-O`, `-T`, `-d/--data`, `-F`, `--json`, `-D`, `--trace*`, `-X`/`--request` (także `--request=`, `-X<METODA>`) inne niż GET/HEAD, **albo host inny niż localhost/prywatny** (eksfiltracja) -- także proxy (`-x`, `--proxy`, `--socks5`), `--resolve`/`--connect-to`, adres zapisany jedną liczbą (`http://134744072/`), `--url` i globy `{}`; host kończy się też na `#` i `\`, więc `http://127.0.0.1#@evil.example` nie jest lokalny |
+| `dig`, `nslookup`, `host`, `ping`, `traceroute`, `getent`, `openssl s_client` | nazwa albo serwer nie jest lokalny (zapytanie DNS może wynieść dane, jak `curl`), `-f` (nazwy z pliku) albo przekierowanie wejścia (`< plik`) |
+| `ip` | cokolwiek poza show/list/get (`ip link set`, `ip route add`...) |
+| `apt`, `rpm` | `apt -o`/`-c` (opcje mogą uruchomić program), `rpm --pipe`/`--eval` |
+| `kubectl`, `helm` | `--kubeconfig`, `--server` (inny klaster albo plik z danymi logowania) |
+| `docker exec` | `-e` (ustawia środowisko komendy w kontenerze) |
 | `sort` | `-o`/`--output`, `--compress-program` (uruchamia program) |
 | `journalctl` | `--vacuum-*`, `--rotate`, `--flush` |
 | `kubectl get secret` | `-o yaml/json/jsonpath/go-template/custom-columns` (także `-o=...`) albo `--template` -- również gdy sekrety są na liście zasobów (`get cm,secret`) -- treść sekretu trafiłaby do LLM |
 
 Odczyty tych ścieżek też wymagają zgody, bo wysłałyby sekrety do providera:
-`/etc/shadow`, klucze SSH, `*.pem`/`*.key`, `.env` (także względne `cat .env`), **`/proc/*/environ` i `/proc/*/root`**
+`/etc/shadow`, klucze SSH, `*.pem`/`*.key`, `.env` (także względne `cat .env`), pliki Pipe `tokens.json`,
+`mcp_secrets.json` i `llm_keys.json`, `.git-credentials`, `.pgpass`, `.netrc`, `.aws/credentials`,
+`.docker/config.json`, `.kube/config`, token k3s, **`/proc/*/environ` i `/proc/*/root`**
 (dowolny PID, `self` i globy; przy `pid: host` to zmienne i katalogi domowe procesów hosta -- obejście
 read-only `/hostfs`), oraz globy w katalogach z sekretami (`cat /etc/s*adow`, `cat /root/.ssh/id_*`).
-Wzorce są sprawdzane także po usunięciu cudzysłowów i backslashy, więc `cat /etc/sha""dow` nie przejdzie.
+Wzorce są sprawdzane także po usunięciu cudzysłowów i backslashy oraz po znormalizowaniu ścieżki
+(`/etc//./shadow`), więc `cat /etc/sha""dow` nie przejdzie; glob w nazwie pliku (`cat ~/.ssh/id_*`) liczy się jak
+ten plik. `jq env`, `jq $ENV` i `ps e` (zmienne środowiskowe procesów) też pytają.
+
+`network_info` sprawdza połączenia tylko do adresów lokalnych i domen, które obsługuje ten serwer, i odrzuca cel
+zaczynający się od `-` (zostałby odczytany jako opcja).
 Te same pliki czytane przez `read_file` też wymagają zgody.
 
 ### CONFIRM -- zmiany stanu
@@ -96,9 +111,13 @@ a dowolny tekst nie może wywrócić klasyfikatora. W CI 300 przykładów na tes
 Każdy wynik narzędzia (komendy, plik, raport workera) przechodzi przez `memory.redact_secrets()` przed
 wysłaniem do providera LLM:
 
-- klucze prywatne (cały blok PEM), klucze AWS, `sk-...`, tokeny GitHub, Slack, Google, botów Telegrama, **JWT**,
-- `NAZWA_Z_PASSWORD/SECRET/TOKEN/API_KEY=wartosc` -- klucz zostaje, wartość znika
-  (`DB_PASSWORD=[ZREDAGOWANO: sekret]`), więc agent wie, że zmienna istnieje. Dopasowanie nie przechodzi
+- klucze prywatne (cały blok PEM), klucze AWS, `sk-...`, `sk_live_`/`rk_live_`, tokeny GitHub (`ghp_`,
+  `github_pat_`), GitLab (`glpat-`), Hugging Face (`hf_`), npm, Slack, Google (`AIza`, `GOCSPX-`, `ya29.`), botów
+  Telegrama, **JWT**, wartości `Authorization: Bearer`/`Basic`,
+- `NAZWA_Z_PASSWORD/SECRET/TOKEN/API_KEY=wartosc`, także `DB_PASS`, `MYSQL_PWD`, klucze JSON/YAML w cudzysłowie
+  (`"password": "..."`), PHP `define('DB_PASSWORD', '...')`, znaczniki XML, `requirepass` i wartości `MCP_*` --
+  klucz zostaje, wartość znika (`DB_PASSWORD=[ZREDAGOWANO: sekret]`), więc agent wie, że zmienna istnieje.
+  Wypełniacze typu `<ustaw>` albo `${ZMIENNA}` zostają. Dopasowanie nie przechodzi
   przez znaki NUL, więc nie zjada całego `/proc/<pid>/environ`,
 - **dane logowania w URL-ach** (`postgres://user:haslo@host` -> `postgres://user:[ZREDAGOWANO]@host`), w tym
   `git remote -v` i `docker inspect`,
@@ -121,7 +140,12 @@ użytkownika, żeby para wywolanie/wynik narzędzia nigdy nie została rozdzielo
 - `write_file` pokazuje **diff względem obecnej treści** (albo podgląd nowego pliku), a przy plikach
   uruchamianych automatycznie (`.bashrc`, `authorized_keys`, cron, systemd, `.gitconfig`) dodaje ostrzeżenie
   o trwałym dostępie.
-- Potwierdzenie jest przypięte do `tool_call_id` w sesji; nowa wiadomość zamiast TAK anuluje operację.
+- Potwierdzenie jest przypięte do `tool_call_id` w sesji i ma własny jednorazowy `confirm_id`. TAK liczy się
+  tylko z identyfikatorem pytania, które widziałeś: TAK bez niego albo do starszego pytania niczego nie uruchamia
+  (starsi klienci, którzy go nie wysyłają, dostają odmowę i trzeba ich zaktualizować). Nowa wiadomość zamiast TAK
+  anuluje operację.
+- Klienci czytają wiersze bezpiecznika tylko poza kodem komendy, więc komenda zawierająca tekst `Bezpiecznik:` nie
+  podrobi planu, a zgody MCP są pokazywane dosłownie.
 - Plan bezpiecznika (kopie, sprawdzenia, weryfikacja) jest częścią potwierdzenia i jest przechowywany w nim --
   po TAK wykonywany jest dokładnie pokazany plan. Komendy sprawdzające (`nginx -t`, `sshd -t`, `docker inspect`...)
   są składane z szablonów w kodzie, parametry przez `shlex.quote`.
@@ -151,22 +175,26 @@ O sprawy ważne Pipe pyta zawsze, z powodem w kodzie:
 | Powód | Przykłady |
 |-------|-----------|
 | dane, których nie skopiuje | `rm -r`, globy, pliki większe niż kopia dziennika (5 MB), `docker rm`, wolumeny, `system prune`, `compose down -v`, `apt remove`, `git reset --hard`, `git clean`, `git checkout -- .`, `kubectl delete` |
-| dostęp do serwera | SSH (`/etc/ssh`, `.ssh/`), użytkownicy i hasła, sudo, PAM, zapora (`ufw`, `iptables`, `nft`), setuid, `chmod 777` |
-| autostart | cron, jednostki systemd, `.bashrc`/`.profile`, `/etc/profile.d`, `rc.local`, `logrotate.d`, hooki gita |
-| system i jego źródła | `/usr`, `/boot`, `/etc/apt`, `/etc/docker`, `fstab`, `sysctl`, `ld.so.preload`, `systemctl mask` |
-| kod | pliki skryptów i programów (`.php`, `.py`, `.sh`, `.js`, `.htaccess`...), pliki compose i `Dockerfile` (`compose up -d` jest rutyna, więc to one mówią, co się uruchomi), `pip`/`npm install`, `docker run/exec`, `kubectl apply`, `kubectl set image`, `git pull <adres>`, `bash skrypt.sh`, `apt install ./plik.deb`, `apt -o Dpkg::Pre-Invoke` |
+| dostęp do serwera | SSH (`/etc/ssh`, `.ssh/`), użytkownicy i hasła, sudo, PAM, zapora (`ufw`, `iptables`, `nft`), setuid (także `install -m 4755` i `cp`/`ln` na chronione pliki), `chmod 777`, ukryte pliki i katalogi w katalogach domowych (`~/.config`, `~/.local`...) |
+| autostart | cron, jednostki systemd (także jednostka podana ścieżką, drop-iny, jednostki dowiązane spoza katalogów systemowych albo w `/run`), `.bashrc`/`.profile`, `/etc/profile.d`, `rc.local`, `logrotate.d`, wszystko w `.git` |
+| system i jego źródła | całe `/etc` poza konfiguracją serwera WWW (więc `/etc/hosts` też pyta), `/usr` (z `/usr/local`), `/run`, `/boot`, stan pakietów i usług w `/var/lib` (dpkg, apt, rpm, systemd), `fstab`, `sysctl`, `ld.so.preload`, `systemctl mask` |
+| kod | pliki skryptów i programów (`.php`, `.py`, `.sh`, `.js`, `.htaccess`...), pliki compose i `Dockerfile` (`compose up -d` jest rutyną, więc to one mówią, co się uruchomi), compose z `-f`/`--file`, `--project-directory`, `--env-file` albo `COMPOSE_FILE`, `pip`/`npm install`, `docker run/exec`, `kubectl apply`, `kubectl set image`, `git pull <adres>`, `bash skrypt.sh`, `apt install ./plik.deb`, `apt -o Dpkg::Pre-Invoke` |
 | kontener z dostępem do hosta | `docker run` z `--privileged`, `docker.sock`, `--cap-add`, `--network host`, montowaniem `/` |
 | katalog strony | pliki w `/var/www`, `/srv/www`, `public_html`, `public/`, `static/`, `uploads/` -- to, co tam trafi, widać z internetu |
 | wystawienie katalogów | konfiguracja serwera WWW z nowym `root`, `alias`, `autoindex`; plik konfiguracji skopiowany spoza katalogu serwera albo treść z innego pliku (`cat x > /etc/nginx/...`) |
 | dane wychodzące | `curl`/`wget` do obcych hostów, `git push`, `scp`, `rsync`, `nc` |
 | odcięcie dostępu albo Pipe | zatrzymanie `ssh`, `docker`, sieci; kontener i projekt compose samego Pipe; `nginx -s stop`; `kill` |
 | restart maszyny | `reboot`, `shutdown` |
-| sekrety i dane Pipe | `.env`, klucze, `tokens.json`, katalog danych Pipe |
+| sekrety i dane Pipe | `.env`, klucze, `tokens.json`, `mcp_secrets.json`, `.git-credentials`, `.pgpass`, `.netrc`, dane logowania do chmury i klastra, katalog danych Pipe (także w warsztacie) |
 | zdalne serwery | zmiana plików na celu ssh/docker/kubectl -- tam nie ma kopii po stronie Pipe |
 | niewiadome | komenda, której Pipe nie rozpoznaje, podstawienie `$(...)`, zmienne przed komendą (`LD_PRELOAD=`) |
 
+`date`, `hostname` i `sensors` liczą się jako odczyt tylko w formach odczytu (`date -s` albo `hostname nowa` pytają).
+
 Pytanie wraca też dla każdej zmiany w turze, w której model czytał stronę z internetu, wynik serwera MCP albo
-załącznik (jak przy YOLO), dla operacji, o które model sam poprosił (`requires_confirmation: true`), dla zapisu
+załącznik (jak przy YOLO), i w turach zaczętych od alertu: *Zbadaj*, *Napraw*, `/audyt napraw` i automatyczne
+badanie niosą tekst z logów i alertów, więc wstrzymują autonomię i YOLO do Twojej następnej własnej wiadomości.
+Wraca też dla operacji, o które model sam poprosił (`requires_confirmation: true`), dla zapisu
 pamięci Pipe (skille, SERVER.md), nowych celów, rutyn i serwerów MCP oraz zawsze dla roli viewer i w trybie
 obserwacji. Błąd reguły oznacza pytanie, nigdy wykonanie.
 
@@ -220,7 +248,7 @@ W kontenerze (`backend/docker-compose.observe.yml`, tylko tryb docker):
 - kontener nie ma uprawnień jądra poza `DAC_READ_SEARCH` (czytanie plików) i `NET_RAW` (ping) i działa
   z `no-new-privileges`; `/proc/*/environ` procesów hosta jest wtedy nieczytelny.
 
-Zapisywalne zostają `backend/data` (pamięć Pipe) i `/tmp` hosta (socket dla bota Telegram). W trybie native
+Zapisywalne zostają `backend/data` (pamięć Pipe) i `/run/pipe` hosta (socket dla bota Telegram). W trybie native
 obowiązuje tylko ochrona w aplikacji: proces działa jako root. Pełny tryb przywraca
 `sudo bash scripts/install-server.sh --profile full`.
 
@@ -236,8 +264,9 @@ Agent sam decyduje, kiedy sięgnąć do sieci, więc internet jest traktowany ja
   backend, np. alerty z webhooków, się nie liczą). Inny adres -- potwierdzenie.
 - **Tylko publiczny internet** (SSRF): host musi wskazywać wyłącznie na adresy publiczne (`ipaddress.is_global`);
   loopback, sieci prywatne, link-local (metadane chmury `169.254.169.254`), CGNAT i adresy IPv4 w IPv6 są
-  odrzucane -- przy każdym przekierowaniu osobno. Ograniczenie: sprawdzenie DNS i połączenie to dwa kroki
-  (teoretycznie możliwy DNS rebinding); lokalne usługi agent sprawdza przez `network_info`.
+  odrzucane -- przy każdym przekierowaniu osobno. Pipe łączy się dokładnie z adresem, który przed chwilą sprawdził
+  (nazwa służy dalej do TLS i certyfikatu), więc DNS rebinding nie podstawi `127.0.0.1` między sprawdzeniem
+  a połączeniem, a zmienne proxy ze środowiska są pomijane. Lokalne usługi agent sprawdza przez `network_info`.
 - **Prompt injection**: wyniki są oznaczone jako dane, nie polecenia. Stronę z pytaniem czyta osobne zapytanie
   do modelu **bez narzędzi** (`WEB_READER_PROMPT`) -- do agenta trafia tylko odpowiedź. Po przeczytaniu czegokolwiek
   z internetu (`Session.web_tainted`) tryb YOLO jest wstrzymany do następnej wiadomości użytkownika: zmiana
@@ -272,6 +301,18 @@ Plik wysłany przez użytkownika to też obcy tekst -- log może zawierać lini�
   Pipe) zwracają modelowi odmowę -- pytanie o TAK nie powstaje. Egzekwuje to backend, nie klient.
 - Sesja jest przypięta do tożsamości tokenu, która ją założyła: inny token nie odczyta jej historii ani nie
   zatwierdzi cudzej operacji, nawet znając `session_id`.
+- Klient bez roli admin dostaje interfejs przypięty do swojego tokenu (`telegram:42@viewer-<skrót>`), więc nie
+  podszyje się pod innego użytkownika. Przeglądający nie mają notatki VIBE, widzą tylko własne przypomnienia, nie
+  dostają próśb o dostęp do `/web` ani zgód MCP i nie mogą odłożyć, wyciszyć ani odrzucić wspólnych wiadomości
+  w skrzynce.
+- Bez żadnego tokenu (puste `AGENT_TOKEN`, brak tokenów klientów) backend jest otwarty (admin dla każdego
+  połączenia, w porządku za tunelem SSH). Gdy token klienta raz istniał, pamięta to `DATA_DIR/tokens.closed`:
+  odwołanie ostatniego nie otwiera backendu z powrotem. Tokeny urządzeń `pipe web` się nie liczą.
+- Limity połączeń: 256 naraz, 16 przed pierwszym zapytaniem, a pierwsze zapytanie musi przyjść w 15 s. `subscribe`
+  sprawdza token co 2 sekundy i zamyka strumień, gdy został odwołany.
+- Unix socket dla bota Telegram leży w `/run/pipe` (tylko root, 0700), nie we wspólnym `/tmp`. Pipe odmawia
+  katalogu na socket, który jest dowiązaniem albo należy do innego użytkownika, i nie nadpisze pliku, który nie jest
+  socketem. Ścieżka `/tmp/...` ze starego `.env` dalej działa (sam socket ma 0600), ale lepiej ją przenieść.
 
 ## Pipe w internecie (`/web`)
 
@@ -279,9 +320,9 @@ Plik wysłany przez użytkownika to też obcy tekst -- log może zawierać lini�
 
 - mikr.us (`/web wlacz mikrus` albo sam, gdy na hoście jest `/klucz_api`): Caddy po zwykłym HTTP tylko na IPv6
   (`[::]:7443`), HTTPS kończy proxy mikr.us. Odcinek proxy -> serwer idzie bez TLS przez sieć mikr.us; ciasteczko
-  urządzenia ma `Secure`, więc przeglądarka wysyła je tylko po HTTPS. Adres klienta z `X-Forwarded-For` proxy --
-  da się go podrobić, łącząc się z portem wprost, ale służy tylko do pokazania i limitu prób (globalny limit
-  oczekujących próśb zostaje).
+  urządzenia ma `Secure`, więc przeglądarka wysyła je tylko po HTTPS. Z portem da się połączyć wprost, z pominięciem
+  proxy, więc Caddy domyślnie nie ufa `X-Forwarded-For` i bierze adres połączenia. Ustaw `WEB_TRUSTED_PROXIES`
+  (lista CIDR) na sieci proxy mikr.us, żeby widzieć prawdziwe adresy klientów; `/0` jest pomijane.
 - Tunel (`/web wlacz tunel` albo sam, gdy porty 80/443 są nieosiągalne): kontener `cloudflared` (przypięta wersja)
   bez portów, plików i uprawnień (`--cap-drop ALL`, `no-new-privileges`), we wspólnej sieci z kontenerem Pipe --
   most słucha dla niego tylko na `127.0.0.1:7402`, niewidocznym z zewnątrz. Cloudflare kończy TLS, więc widzi ruch strony (treść rozmowy, ciasteczko
@@ -290,21 +331,23 @@ Plik wysłany przez użytkownika to też obcy tekst -- log może zawierać lini�
   Cloudflare). Nowy adres tunelu po restarcie = nowa domena, więc ciasteczka starych urządzeń nie pasują i trzeba je
   wpuścić jeszcze raz.
 
-- Caddy (`caddy:2.11-alpine`, kontener `pipe-web`) ma sieć hosta, ale tylko gniazdo mostu (`/tmp/pipe-web/web.sock`)
+- Caddy (`caddy:2.11-alpine`, kontener `pipe-web`) ma sieć hosta, ale tylko gniazdo mostu (`/run/pipe/web/web.sock`)
   i wolumen certyfikatów -- bez `docker.sock`, `--cap-drop ALL` (+ `NET_BIND_SERVICE`), `no-new-privileges`,
   limity pamięci i procesów, bez API administracyjnego. Przekazuje adres klienta nagłówkiem, którego klient nie
   podrobi (Caddy go nadpisuje).
 - Most w procesie Pipe nie ma tokenu backendu. Bez ciasteczka urządzenia odpowiada tylko strona prośby o dostęp,
   jej pliki i dwa wywołania parowania; reszta to 401. Host musi być adresem strony, Origin -- `https://` tego adresu.
+  Host, Origin i dostęp są sprawdzane przed odczytaniem treści zapytania; zapytanie bez urządzenia może mieć
+  najwyżej 4 KiB, a Caddy też ogranicza rozmiar treści.
 - Parowanie: prośba dostaje kod (6 znaków, bez mylących się liter) i sekret znany tylko stronie, która ją wysłała.
   Zgodę daje administrator z rozmowy (przycisk z backendu albo `/web wpusc <kod>`); kod na ekranie i w wiadomości
   pozwala sprawdzić, że zatwierdzasz swoje urządzenie. Prośba wygasa po 5 minutach, najwyżej 5 próśb na 10 minut
-  z jednego IP i 10 oczekujących naraz. Token urządzenia trafia raz do strony, która poprosiła, i tylko jako
+  z jednego IP, 20 ze wszystkich adresów razem i 10 oczekujących naraz. Token urządzenia trafia raz do strony, która poprosiła, i tylko jako
   ciasteczko `HttpOnly; Secure; SameSite=Lax` (Lax, żeby link z Telegrama otwierał się zalogowany; API to POST
   z kontrolą Origin). Zatwierdzony, a nieodebrany w 2 minuty token jest usuwany.
 - Urządzenie to zwykły token klienta w `tokens.json` (nazwa `web-...`, tylko skrót SHA-256, rola admin albo viewer),
   więc uprawnienia egzekwuje backend jak dla każdego innego tokenu. Wygasa po 30 dniach bez użycia; `/web odwolaj`
-  działa od razu, także dla otwartej karty (strumień zdarzeń sprawdza urządzenie co 25 s). Tokeny urządzeń nie
+  działa od razu, także dla otwartej karty (strumień zdarzeń i odpytywanie zamykają się, gdy tylko urządzenie zostanie odwołane). Tokeny urządzeń nie
   zamykają trybu bez tokenu -- CLI i Telegram bez `AGENT_TOKEN` działają dalej, a strona i tak wymaga urządzenia.
 - Włączenie, wyłączenie, wpuszczanie i odwoływanie -- tylko administrator; każda decyzja trafia do audit logu
   z kodem, urządzeniem i IP. Tryb obserwacji odmawia `/web wlacz`.
@@ -331,9 +374,13 @@ komenda `mcp_servers` `klucz`, tylko administrator, wartość nigdy nie wraca do
 audit logu -- tylko nazwa) -- model nie wskaże `${LLM_API_KEY}` ani tokenu Pipe; tekst wyglądający na sekret
 w konfiguracji -- odmowa. Dodatki z katalogu (`backend/addons/`) przechodzą tę samą walidację; `state: true` daje
 serwerowi nazwany wolumen `pipe-mcp-state-<nazwa>` na `/state` (nigdy katalog hosta; usuwany razem z serwerem),
-a `autoApprove` w katalogu obejmuje tylko logowanie i stan logowania. Dodanie serwera: jedno TAK z podglądem (albo `/mcp dodaj` administratora). Narzędzie bez
-`readOnlyHint` -- TAK przy każdym wywołaniu; adnotacje są deklaracją serwera, więc odczyty bez pytania są bezpieczne
-tylko o tyle, o ile ufasz temu serwerowi (`askAlways: true` w konfiguracji wyłącza to dla niego). Wynik traktowany jak
+a `autoApprove` w katalogu obejmuje tylko logowanie i stan logowania. Dodanie serwera: jedno TAK z podglądem (albo `/mcp dodaj` administratora); podgląd pokazuje każdy nagłówek
+i każdą zmienną środowiskową (odwołania `${MCP_*}` tak, jak są zapisane, długie wartości wpisane wprost tylko jako
+długość), a zastąpienie istniejącego serwera pokazuje starą i nową definicję. Narzędzie bez `readOnlyHint` -- TAK
+przy każdym wywołaniu. `readOnlyHint` to deklaracja serwera, więc sama nie wystarcza: pierwsze wywołanie takiego
+narzędzia pyta, a po Twoim TAK Pipe zapamiętuje dokładnie tę definicję narzędzia (nazwę, opis, schemat, adnotacje).
+Gdy serwer zmieni definicję albo serwer zostanie zastąpiony, pyta znowu. `askAlways: true` w konfiguracji sprawia,
+że pyta każde wywołanie. Wynik traktowany jak
 treść z internetu (YOLO wyłączone do następnej wiadomości), argument z sekretem nie wychodzi. Tryb obserwacji i viewer:
 tylko odczyty. Każde wywołanie jest w audit logu.
 
@@ -390,11 +437,14 @@ Warsztat (`WORKSPACE_DIR`, domyślnie `/root/pipe-workspace`) to jedyne miejsce,
 pytania. Granice:
 
 - **Zapis plików bez potwierdzenia** tylko wtedy, gdy podana ścieżka i ścieżka po rozwiązaniu symlinków leżą w
-  warsztacie i nie jest to plik startowy (`.bashrc`, cron, systemd...) -- link w sklonowanym repozytorium nie
+  warsztacie i nie jest to plik startowy (`.bashrc`, cron, systemd...) ani plik z sekretami (`.env`, klucze) --
+  link w sklonowanym repozytorium nie
   wyprowadzi zapisu poza warsztat. Każdy taki zapis jest w audit logu z dopiskiem `[warsztat]`.
 - **Kod z repozytorium nigdy nie działa w procesie ani kontenerze Pipe** (tam jest `docker.sock`). `exec` uruchamia
   go w jednorazowym kontenerze z oficjalnego obrazu języka: tylko katalog projektu jako `/work`, bez `docker.sock`,
-  `--cap-drop ALL`, `no-new-privileges`, limit pamięci, procesów i czasu. Sieć ma (instalacja zależności).
+  `--cap-drop ALL`, `no-new-privileges`, limit pamięci, procesów i czasu, bez sieci (`--network none`). Komenda,
+  która potrzebuje sieci (instalacja zależności), idzie z `network: true` i zawsze najpierw pyta, z ostrzeżeniem, że
+  może wysłać dane gdziekolwiek.
 - **`clone`**: tylko `https://` albo `git@`, `--depth 1`, bez hooków, submodułów i LFS, bez pytania o hasło; za duże
   repozytorium (`PROJECT_MAX_MB`) jest od razu usuwane.
 - **README i AGENTS.md to dane.** Po ich przeczytaniu (albo po treści z internetu) `exec` znów wymaga potwierdzenia
@@ -415,8 +465,9 @@ Samodzielne badanie to worker tylko z odczytami, z limitem `AUTO_INVESTIGATE_DAI
 Pamięć trafia do promptu KAZDEJ przyszłej rozmowy (SERVER.md, DIRECTORY, VIBE) albo jest ładowana na żądanie
 (skille), więc jeden udany prompt injection mógłby zaszczepić tam trwałą instrukcję. Obrona:
 
-- **Zapis/zastapienie skilla i pełne nadpisanie SERVER.md wymagają potwierdzenia** (z podglądem treści/diffem) --
-  najsilniejsze wektory trwałej injekcji nie przechodzą bez Twojego TAK.
+- **Zapis/zastąpienie skilla i zmiana SERVER.md (pełne nadpisanie albo jedna sekcja) wymagają potwierdzenia**
+  (z podglądem treści/diffem) -- najsilniejsze wektory trwałej injekcji nie przechodzą bez Twojego TAK. Treść
+  SERVER.md zawierająca znaczniki ramki pamięci Pipe jest odrzucana.
 - **Każdy inny zapis pamięci jest zgłaszany widocznym komunikatem `[PAMIEC]`** (Telegram i CLI) -- pamięci
   nie da się zmienić po cichu, nawet gdy model próbuje to ukryć w swojej odpowiedzi.
 - każdy zapis jest w audit logu (ścieżka, bez treści),
@@ -483,9 +534,14 @@ Mimo to przeglądaj od czasu do czasu `backend/data/` (`/server`, `/katalogi`, `
 [2026-09-24 14:30:02] [worker:web-1@telegram:123456789] [SAFE] ssh ... web-1 -- 'uptime' → exit_code=0
 ```
 
-Zawartość plików (read_file, write_file, pamięć) nigdy nie trafia do logu. Znaki nowej linii w komendzie są
+Zawartość plików (read_file, write_file, pamięć) nigdy nie trafia do logu, a sekrety w argumentach komend są
+redagowane tak samo jak wyniki narzędzi (`mysql -pS3cret` nie zostanie zapisane). Plik powstaje z prawami 0600.
+Znaki nowej linii w komendzie są
 escapowane (`\n`), więc komenda z `\n` nie sfalszuje kolejnych wpisów. Token porównywany jest w stałym czasie
 (`hmac.compare_digest`).
+
+Katalog danych Pipe (`DATA_DIR`) dostaje przy starcie prawa 0700, a pliki z sekretami w nim (`llm_keys.json`,
+`mcp_secrets.json`, `mcp_servers.json`) powstają z prawami 0600 od pierwszego bajtu.
 
 ## Zalecenia
 
@@ -516,7 +572,13 @@ To narzędzie pobiera kod z sieci i uruchamia go z uprawnieniami agenta, więc j
 - `apply` wykonuje się bez pytania jak inna rutyna (przy `AUTONOMY=0` po potwierdzeniu), a rola viewer jest
   odrzucana z góry;
 - projekt, katalog i usługi compose pochodzą z etykiet Dockera własnego kontenera i są cytowane pojedynczo;
-- naraz działa jedna aktualizacja; kontener pomocniczy dostaje `docker.sock` i katalog repozytorium, nic więcej.
+- naraz działa jedna aktualizacja; kontener pomocniczy dostaje `docker.sock` i katalog repozytorium, nic więcej;
+- oficjalne obrazy `ghcr.io/kvmyk/pipe` i `ghcr.io/kvmyk/pipe-telegram` są pobierane po tagu, ich podpis cosign jest
+  sprawdzany (workflow wydania na tagu wydania, wystawca OIDC GitHuba) i uruchamiany jest zweryfikowany digest. Zły
+  podpis przerywa aktualizację. `scripts/install-server.sh` robi to samo przy instalacji. Bez cosign na hoście
+  pobierana jest przypięta wersja sprawdzana sumą SHA-256. `PIPE_SKIP_IMAGE_VERIFY=1` wyłącza sprawdzanie;
+  `PIPE_RELEASE_DIGEST` / `PIPE_TELEGRAM_RELEASE_DIGEST` (`sha256:...`) zastępują cosign digestem sprawdzonym
+  samodzielnie.
 
 Zaufanie przenosi się na zdalne repozytorium: kto może wypchnąć commit na śledzona gałąź, ten przy następnej aktualizacji
 uruchomi kod na serwerze. To ta sama granica co przy ręcznym `git pull`, ale warto o niej pamiętać.
