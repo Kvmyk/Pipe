@@ -545,3 +545,39 @@ class TestTerminalSafety:
         text = "zażółć\tgęślą\nrodzina 👨‍👩‍👧"
         assert cli.clean({"a": [text, 1, None]}) == {"a": [text, 1, None]}
         assert cli.clean("linia\r\ndruga") == "linia\ndruga"
+
+
+# ─── Punkt 8: install.ps1 ustawia uprawnienia przed zapisaniem tokenu ───────
+
+def _token_block() -> str:
+    script = (ROOT / "install.ps1").read_text(encoding="utf-8")
+    start = script.index("if ($AgentToken) {")
+    return script[start:script.index("# Zbuduj argumenty", start)]
+
+
+class TestWindowsInstallerToken:
+
+    def test_rights_are_set_before_the_token_is_written(self):
+        block = _token_block()
+        created, restricted = block.index("New-Item -ItemType File"), block.index("icacls $TokenPath")
+        checked, written = block.index("$LASTEXITCODE -ne 0"), block.index("Set-Content")
+        assert created < restricted < checked < written
+        assert "exit 1" in block and block.isascii()       # PowerShell 5.1 czyta plik bez BOM jako ANSI
+
+    @pytest.mark.skipif(sys.platform != "win32" or not shutil.which("powershell"), reason="Windows PowerShell")
+    @pytest.mark.parametrize("broken", [False, True])
+    def test_block_runs_in_powershell(self, tmp_path, broken):
+        prelude = 'function T($a, $b) { $b }\n$AgentToken = "tajny-token"\n$env:PIPE_HOME = "%s"\n' % tmp_path
+        if broken:
+            prelude += "function icacls { cmd /c exit 5 }\n"
+        script = tmp_path / "block.ps1"
+        script.write_text(prelude + _token_block(), encoding="ascii")
+        result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                                capture_output=True, text=True, timeout=60)
+        token = tmp_path / "token"
+        if broken:
+            assert result.returncode == 1 and not token.exists(), result.stdout + result.stderr
+            return
+        assert result.returncode == 0 and token.read_text().strip() == "tajny-token", result.stdout + result.stderr
+        rights = subprocess.run(["icacls", str(token)], capture_output=True, text=True).stdout
+        assert "(I)" not in rights and rights.count(":(") == 1, rights
