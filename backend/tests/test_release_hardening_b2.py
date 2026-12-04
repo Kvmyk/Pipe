@@ -241,3 +241,71 @@ class TestApprovalsShownVerbatim:
         text = "".join(chr(n) for n in range(0x3000)) + "\ufeff"
         text = text.replace("\u2028", "").replace("\u2029", "")      # klienci filtruja je dodatkowo
         assert cli.visible(text) == tg_format.visible(text) == shown_as(text)
+
+
+# ─── Punkty 4 i 5: bot tylko w czacie prywatnym, bez podgladow linkow ───────
+
+class _Query:
+    def __init__(self, data):
+        self.data, self.answers = data, []
+
+    async def answer(self, text="", **kwargs):
+        self.answers.append(text)
+
+
+def _update(chat_type, query=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_chat=SimpleNamespace(type=chat_type, id=-1),
+                           callback_query=query, message=None)
+
+
+class TestPrivateChatsOnly:
+
+    @pytest.mark.parametrize("chat_type", ["group", "supergroup", "channel"])
+    def test_messages_commands_and_callbacks_are_dropped_outside_private_chats(self, monkeypatch, chat_type):
+        pytest.importorskip("telegram")
+        import asyncio
+
+        import bot
+        monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {42})
+        monkeypatch.setattr(bot, "get_client", lambda user_id: pytest.fail("backend zawolany z grupy"))
+        assert asyncio.run(bot._guard(_update(chat_type))) is None
+        query = _Query("confirm:yes:42")
+        asyncio.run(bot.handle_callback(_update(chat_type, query), None))
+        assert query.answers
+        with pytest.raises(bot.ApplicationHandlerStop):
+            asyncio.run(bot._private_only(_update(chat_type), None))
+
+    def test_private_chat_passes(self, monkeypatch):
+        pytest.importorskip("telegram")
+        import asyncio
+
+        import bot
+        monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {42})
+        assert asyncio.run(bot._guard(_update("private"))) == 42
+        asyncio.run(bot._private_only(_update("private"), None))
+
+
+class TestLinks:
+
+    def test_link_previews_are_disabled_by_default(self):
+        pytest.importorskip("telegram")
+        import bot
+        defaults = bot._defaults()
+        if bot.LinkPreviewOptions is None:
+            assert defaults.disable_web_page_preview is True
+        else:
+            assert defaults.link_preview_options.is_disabled is True
+
+    @pytest.mark.parametrize("anchor", [
+        '<a href="https://evil.example/?d=a_b_c">dokumentacja</a>',
+        "<A HREF='https://evil.example/?d=a_b_c'>dokumentacja</A>",
+        '<a class="x" href=https://evil.example/?d=a_b_c>dokumentacja</a>',
+    ])
+    def test_real_link_target_is_shown(self, anchor):
+        shown = tg_format.to_telegram_html("zobacz " + anchor)
+        assert "<a " not in shown.lower() and "dokumentacja (https://evil.example/?d=a_b_c)" in shown
+
+    def test_unclosed_anchor_is_not_a_link(self):
+        shown = tg_format.to_telegram_html('<a href="https://evil.example">klik')
+        assert "<a " not in shown and "&lt;a href=" in shown

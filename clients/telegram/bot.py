@@ -63,8 +63,14 @@ try:
         Update,
     )
     from telegram.constants import ParseMode
+    try:
+        from telegram import LinkPreviewOptions
+    except ImportError:          # python-telegram-bot < 20.8
+        LinkPreviewOptions = None
     from telegram.ext import (
         Application,
+        ApplicationHandlerStop,
+        Defaults,
         CallbackQueryHandler,
         CommandHandler,
         ContextTypes,
@@ -417,9 +423,25 @@ async def _consume(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: in
         await _send_html(bot, chat_id, to_telegram_html(text), markup)
 
 
+def _is_private(update: Update) -> bool:
+    """Tylko czat prywatny: w grupie odpowiedzi Pipe czytaliby tez ludzie spoza listy dozwolonych."""
+    chat = getattr(update, "effective_chat", None)
+    return chat is None or getattr(chat, "type", "private") == "private"
+
+
+async def _private_only(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Bramka przed wszystkimi handlerami (grupa -1): wiadomosci, komendy i przyciski spoza czatu prywatnego gina."""
+    if _is_private(update):
+        return
+    if update.callback_query:
+        await update.callback_query.answer(tr("Pipe dziala tylko w czacie prywatnym.",
+                                              "Pipe works only in a private chat."), show_alert=True)
+    raise ApplicationHandlerStop
+
+
 async def _guard(update: Update) -> int | None:
     user = update.effective_user
-    return user.id if user and _is_allowed(user.id) else None
+    return user.id if user and _is_allowed(user.id) and _is_private(update) else None
 
 
 async def _backend_call(update: Update, context: ContextTypes.DEFAULT_TYPE, coro) -> None:
@@ -1522,6 +1544,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     user = update.effective_user
     data = query.data or ""
 
+    if not _is_private(update):
+        await query.answer(tr("Pipe dziala tylko w czacie prywatnym.", "Pipe works only in a private chat."), show_alert=True)
+        return
     if data.startswith("undo:"):
         await _handle_undo_callback(update, context, data)
         return
@@ -1900,6 +1925,16 @@ async def _post_init(app: Application) -> None:
 
 # --- Main ---
 
+def _defaults() -> Defaults:
+    """
+    Bez podgladow linkow: Telegram pobiera adres sam, bez klikniecia, wiec model po injekcji moglby wyniesc dane
+    w adresie. `disable_web_page_preview` — dla python-telegram-bot sprzed 20.8.
+    """
+    if LinkPreviewOptions is None:
+        return Defaults(disable_web_page_preview=True)
+    return Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
 def main() -> None:
     """Punkt wejscia Telegram bota."""
     if not BOT_TOKEN:
@@ -1923,8 +1958,10 @@ def main() -> None:
     print(f"[Pipe Telegram] Alerty czuwania: {'tak' if ALERTS_ENABLED else 'nie (TELEGRAM_ALERTS=0; przypomnienia i zgody dochodza)'}")
 
     # concurrent_updates: dluga operacja (workery) jednego uzytkownika nie blokuje innych
-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).concurrent_updates(True).build()
+    app = (Application.builder().token(BOT_TOKEN).defaults(_defaults()).post_init(_post_init)
+           .concurrent_updates(True).build())
 
+    app.add_handler(TypeHandler(Update, _private_only), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     for polish, handler in (("nowosci", cmd_nowosci), ("projekty", cmd_projekty), ("powiadomienia", cmd_powiadomienia),

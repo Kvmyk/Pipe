@@ -47,6 +47,9 @@ _ALLOWED_TAG = re.compile(
 _CODE_BLOCK = re.compile(r"(`{3,})[\w-]*\n(.*?)\n?\1(?!`)", re.DOTALL)
 _INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
+_ANCHOR = re.compile(r"""<a\s[^<>]*?href\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s<>"']+))[^<>]*>(.*?)</a\s*>""",
+                     re.IGNORECASE | re.DOTALL)
+_ANCHOR_TAG = re.compile(r"</?a[\s>]", re.IGNORECASE)
 
 TELEGRAM_MAX_LENGTH = 4000
 
@@ -61,6 +64,8 @@ def _sanitize_html(text: str) -> str:
     out: list[str] = []
     pos = 0
     for match in _ALLOWED_TAG.finditer(text):
+        if _ANCHOR_TAG.match(match.group(0)):
+            continue                    # linku z tekstu nie przepuszczamy — zostanie pokazany doslownie
         out.append(_escape_text(text[pos:match.start()]))
         out.append(match.group(0))
         pos = match.end()
@@ -93,6 +98,16 @@ def to_telegram_html(text: str, allow_tags: bool = True) -> str:
 
     text = _CODE_BLOCK.sub(_stash("pre"), text)
     text = _INLINE_CODE.sub(_stash("code"), text)
+
+    if allow_tags:
+        # <a href> -> "tekst (adres)": widac, dokad prowadzi; adres odlozony jak kod, zeby Markdown go nie zmienil
+        def _show_target(match: re.Match[str]) -> str:
+            url = html.unescape(next(g for g in match.group(1, 2, 3) if g is not None))
+            code.append(html.escape(url, quote=False))
+            stashed, label = f"\x00{len(code) - 1}\x00", match.group(4)
+            return stashed if html.unescape(label).strip() == url else f"{label} ({stashed})"
+
+        text = _ANCHOR.sub(_show_target, text)
 
     if not allow_tags:
         text = html.escape(text, quote=False)
