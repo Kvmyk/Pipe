@@ -186,12 +186,35 @@ def caddyfile(host: str, port: int, *, internal: bool = False) -> str:
     )
 
 
-def mikrus_caddyfile(host: str, listen: int) -> str:
+def trusted_proxies(raw: str | None = None) -> list[str]:
+    """
+    Sieci proxy, ktorych naglowki X-Forwarded-For / X-Real-IP sa wiarygodne (`WEB_TRUSTED_PROXIES`, CIDR po przecinku).
+    Domyslnie zadne: port Caddy na IPv6 jest osiagalny z internetu bez proxy mikr.us, a podrobiony naglowek dawal
+    kazdej probie nowy "adres" i omijal limit prob parowania.
+    """
+    found = []
+    for item in (os.environ.get("WEB_TRUSTED_PROXIES", "") if raw is None else raw).replace(" ", ",").split(","):
+        if not item.strip():
+            continue
+        try:
+            network = ipaddress.ip_network(item.strip(), strict=False)
+        except ValueError:
+            continue
+        if network.prefixlen == 0:
+            continue                                  # 0.0.0.0/0 i ::/0 to "ufaj wszystkim" — nie
+        found.append(str(network))
+    return found
+
+
+def mikrus_caddyfile(host: str, listen: int, trusted: list[str] | None = None) -> str:
     """mikr.us: zwykle HTTP tylko na IPv6 — HTTPS konczy proxy mikr.us. Host ustawiany na publiczny adres (most go
-    sprawdza), adres klienta z naglowka proxy (tylko do pokazania i limitu prob)."""
+    sprawdza). Adres klienta z naglowka proxy tylko od zaufanych sieci (`trusted_proxies()`), inaczej adres polaczenia
+    (do pokazania i limitu prob)."""
+    trusted = trusted_proxies() if trusted is None else trusted
+    servers = (f"\tservers {{\n\t\ttrusted_proxies static {' '.join(trusted)}\n"
+               "\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n\t}\n") if trusted else ""
     return (
-        "{\n\tadmin off\n\tauto_https off\n\tservers {\n\t\ttrusted_proxies static 0.0.0.0/0 ::/0\n"
-        "\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n\t}\n}\n"
+        "{\n\tadmin off\n\tauto_https off\n" + servers + "}\n"
         f"http://:{listen} {{\n\tbind tcp6/[::]\n"
         f"\treverse_proxy unix//run/pipe-web/{SOCKET_NAME} {{\n"
         "\t\tflush_interval -1\n"

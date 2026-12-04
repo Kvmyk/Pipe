@@ -517,3 +517,33 @@ def test_fetch_ignores_proxy_environment(monkeypatch):
         websearch._open(request, 1)
     proxies = [h for h in built if isinstance(h, urllib.request.ProxyHandler)]
     assert proxies and proxies[0].proxies == {}
+
+
+# ─── 8. /web (mikr.us): naglowki adresu klienta tylko od zaufanego proxy ────
+
+def test_mikrus_caddy_trusts_no_forwarded_headers_by_default(monkeypatch):
+    from backend.core import webpublic
+
+    monkeypatch.delenv("WEB_TRUSTED_PROXIES", raising=False)
+    config = webpublic.mikrus_caddyfile("srv-7443.mikrus.cloud", 7443)
+    assert "trusted_proxies" not in config and "client_ip_headers" not in config
+    assert "X-Pipe-Client-Ip {client_ip}" in config
+    monkeypatch.setenv("WEB_TRUSTED_PROXIES", "2001:db8:1::/48, ::/0, 0.0.0.0/0, nonsense")
+    config = webpublic.mikrus_caddyfile("srv-7443.mikrus.cloud", 7443)
+    assert "trusted_proxies static 2001:db8:1::/48\n" in config and "::/0" not in config
+
+
+def test_pairing_has_a_global_budget():
+    from backend.core import webaccess
+
+    webaccess.reset()
+    try:
+        now = 1_000_000.0
+        for i in range(webaccess.GLOBAL_LIMIT):
+            pairing, _ = webaccess.start("Mozilla", f"2001:db8::{i}", now=now)
+            webaccess._pairings[pairing.id].status = "denied"     # nie blokuje MAX_PENDING — liczy sie budzet
+        with pytest.raises(webaccess.AccessError):
+            webaccess.start("Mozilla", "2001:db8::ffff", now=now + 1)    # kazda proba z "nowego" adresu
+        webaccess.start("Mozilla", "2001:db8::ffff", now=now + webaccess.IP_WINDOW + 1)
+    finally:
+        webaccess.reset()
