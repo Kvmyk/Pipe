@@ -43,7 +43,10 @@ async def handle_reminder(
     operation = str(args.get("operation", "list") or "list").strip().lower()
 
     if operation == "list":
-        reply(session, tool_call, reminders.render_list())
+        items = reminders.load_reminders()
+        if session.role == "viewer":
+            items = [item for item in items if reminders.owned_by(item, session.interface)]
+        reply(session, tool_call, reminders.render_list(items))
         return
 
     if operation == "cancel":

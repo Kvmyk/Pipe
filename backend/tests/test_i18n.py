@@ -168,9 +168,9 @@ class TestConfirmationProtocol:
         declined = next(m for m in session.messages if m.get("tool_call_id") == "c1")
         assert declined["content"] == "The user declined this operation."
 
-    def test_polish_confirm_still_detected(self, monkeypatch):
+    def test_plain_text_does_not_create_confirmation(self, monkeypatch):
         monkeypatch.setenv("PIPE_LANG", "pl")
-        assert event_frame("[POTWIERDZ] Komenda wymaga potwierdzenia: `rm x`")["status"] == "confirm"
+        assert event_frame("[POTWIERDZ] Komenda wymaga potwierdzenia: `rm x`")["status"] == "ok"
         assert event_frame("[BLAD] cos")["status"] == "error"
 
     def test_tool_result_for_model_is_english(self, english):

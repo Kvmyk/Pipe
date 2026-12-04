@@ -927,7 +927,7 @@ def format_reminder(event: dict, limit: int = 3000) -> str:
 
 def reminder_recipients(event: dict, admins: set[int], viewers: set[int]) -> list[int]:
     """Przypomnienie z Telegrama wraca do tego, kto je ustawil; ustawione gdzie indziej (CLI) — do administratorow."""
-    origin = str(event.get("to", ""))
+    origin = str(event.get("to", "")).split("@", 1)[0]     # viewer: telegram:<id>@viewer-<skrot> (server.bound_interface)
     if origin.startswith("telegram:") and origin.split(":", 1)[1].isdigit():
         user_id = int(origin.split(":", 1)[1])
         if user_id in admins or user_id in viewers:

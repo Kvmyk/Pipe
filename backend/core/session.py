@@ -4,6 +4,7 @@ Obiekty danych dla agenta — sesja i żądania potwierdzenia.
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal
@@ -38,6 +39,16 @@ class ConfirmationRequest:
     # Samodzielnosc (core/autonomy.py): True — rutyna, Pipe wykonuje bez pytania; False — zawsze pyta;
     # None — o komendzie i zapisie pliku decyduja reguly, operacja narzedzia (`action`/`stream`) pyta.
     auto: bool | None = None
+    confirm_id: str = field(default_factory=lambda: secrets.token_hex(8), init=False)
+
+
+class ConfirmationPrompt(str):
+    """Tekst podgladu powiazany z jedna oczekujaca operacja."""
+
+    def __new__(cls, text: str, confirm_id: str):
+        prompt = super().__new__(cls, text)
+        prompt.confirm_id = confirm_id
+        return prompt
 
 
 @dataclass
@@ -59,8 +70,8 @@ class Session:
     # Tryb YOLO (/yolo): operacje wymagajace potwierdzenia wykonuja sie bez pytania — tylko admin,
     # tylko ta sesja, domyslnie wylaczony i zapominany przy restarcie backendu.
     yolo: bool = False
-    # Internet: adresy z wynikow web_search (web_fetch czyta je bez pytania) i znacznik, ze w tej
-    # turze model czytal tresc z internetu — wtedy YOLO jest wstrzymane do nastepnej wiadomosci uzytkownika.
+    # Adresy z web_search oraz flaga nieufnych danych (np. strona, zalacznik albo raport
+    # badania). YOLO i samodzielnosc czekaja na nastepna wiadomosc uzytkownika.
     web_urls: set[str] = field(default_factory=set)
     web_tainted: bool = False
     # Narzedzia na zadanie (core/toolsets.py): grupy, ktorych pelne opisy model dostaje w tej rozmowie.
@@ -115,7 +126,7 @@ class Session:
             base
             + tr("\n\n--- SRODOWISKO ---\n", "\n\n--- ENVIRONMENT ---\n") + runtime.describe()
             + prompt("workspace_block")(settings.WORKSPACE_DIR, settings.WORKSPACE_AUTONOMY)
-            + prompt_context(self.user_key)
+            + prompt_context(self.user_key if self.role == "admin" else None)
             + _mcp_block()
             + prompt_alerts()
             + (prompt("VIEWER_BLOCK") if self.role == "viewer" else "")
