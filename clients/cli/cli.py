@@ -11,7 +11,7 @@ do lokalnego portu TCP. Dzięki temu użytkownik nie musi ręcznie konfigurować
 Schemat połączenia:
     Laptop → SSH tunnel → Serwer
       CLI --------------------→ backend/server.py
-      :7379 (local TCP)       /tmp/vps-agent.sock (remote Unix)
+      :7379 (local TCP)       /run/pipe/vps-agent.sock (remote Unix)
 
 Użycie:
     python cli.py --host user@serwer.example.com
@@ -128,7 +128,7 @@ BRIDGE_MODE = False
 # ─── Stałe ───────────────────────────────────────────────────────────────────
 DEFAULT_SSH_PORT: int = 22
 DEFAULT_LOCAL_PORT: int = 7379           # lokalny port TCP dla tunelu SSH
-REMOTE_SOCKET: str = "/tmp/vps-agent.sock"  # socket na serwerze
+REMOTE_SOCKET: str = "/run/pipe/vps-agent.sock"  # socket na serwerze
 READ_LIMIT: int = 32 * 1024 * 1024       # ramki z diagramami (base64) sa duze
 DIAGRAMS_DIR: Path = Path(os.getenv("PIPE_DIAGRAMS_DIR", str(Path.home() / ".pipe" / "diagrams")))
 OPEN_IMAGES: bool = False                # ustawiane flaga --open
