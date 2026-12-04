@@ -54,14 +54,17 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from backend.core import memory, runtime, webaccess
+from backend.core import memory, runtime, sockdir, webaccess
 from backend.core.i18n import tr
 
 CONTAINER = "pipe-web"
 VOLUME = "pipe-web-caddy"
 CADDY_IMAGE = "caddy:2.11-alpine"
 LABEL = "pipe.web"
-SOCKET_DIR = "/tmp/pipe-web"
+# Katalog gniazda mostu dla Caddy (montowany do kontenera pipe-web). Nie we wspolnym /tmp hosta: lokalny uzytkownik
+# mogl zalozyc /tmp/pipe-web przed Pipe i jako wlasciciel podmienic gniazdo (core/sockdir.py). W trybie docker
+# /run/pipe jest zamontowany pod ta sama sciezka (docker-compose.yml), wiec sciezka kontenera = sciezka hosta.
+SOCKET_DIR = f"{sockdir.default_dir()}/web"
 SOCKET_NAME = "web.sock"
 TUNNEL_IMAGE = "cloudflare/cloudflared:2026.10.4"
 PATCH_LABEL = "pipe.patch.base"     # to samo co vulns.PATCH_LABEL: obraz z warstwa poprawek Pipe
@@ -546,11 +549,11 @@ async def start_bridge(state: State, backend_socket: str, publish: Callable[[dic
     from clients.webui.server import READ_LIMIT, WebBridge
 
     await stop_bridge()
-    os.makedirs(SOCKET_DIR, mode=0o700, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o700)
+    parent = os.path.dirname(os.path.abspath(SOCKET_DIR))
+    if not sockdir._shared_sticky(parent):
+        sockdir.ensure_private_dir(parent)          # /run/pipe: tez wlasciciel = Pipe, bez dowiazan
     path = socket_path()
-    if os.path.exists(path):
-        os.unlink(path)
+    sockdir.prepare_socket(path)                    # SOCKET_DIR 0700 wlasciciela, stare gniazdo usuniete
     _state = state
     _bridge = WebBridge("unix:" + backend_socket, 0, "", lang=lang(), server_label=state.host,
                         public=_Access(state, publish))

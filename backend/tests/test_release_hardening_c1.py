@@ -354,3 +354,85 @@ def test_audit_log_redacts_and_is_private(tmp_path, monkeypatch):
         os.chmod(log, 0o644)
         asyncio.run(audit.log_safe("cli", "ls", 0))
         assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+# ─── 6. Gniazda poza wspolnym /tmp, bez cudzych katalogow i dowiazan ────────
+
+@pytest.mark.skipif(os.name != "posix", reason="gniazda i wlasciciele POSIX")
+class TestSocketDirs:
+
+    def test_defaults_are_not_in_shared_tmp(self, monkeypatch):
+        from backend.core import sockdir
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        assert sockdir.default_dir() == "/run/pipe"
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert sockdir.default_dir() == "/tmp/pipe-1000"            # prywatny katalog, sprawdzany jak kazdy inny
+
+    def test_private_dir_is_created_0700(self, tmp_path):
+        from backend.core import sockdir
+
+        target = tmp_path / "run" / "pipe"
+        sockdir.ensure_private_dir(str(target))
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+        os.chmod(target, 0o755)
+        sockdir.ensure_private_dir(str(target))
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+    def test_symlinked_dir_is_refused(self, tmp_path):
+        from backend.core import sockdir
+
+        (tmp_path / "elsewhere").mkdir()
+        os.symlink(tmp_path / "elsewhere", tmp_path / "pipe-web")
+        with pytest.raises(sockdir.UnsafeSocketDir):
+            sockdir.ensure_private_dir(str(tmp_path / "pipe-web"))
+
+    def test_dir_of_another_user_is_refused(self, tmp_path, monkeypatch):
+        from backend.core import sockdir
+
+        (tmp_path / "pipe-web").mkdir(mode=0o700)
+        real = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: real + 1)        # katalog zalozony "przez kogos innego"
+        with pytest.raises(sockdir.UnsafeSocketDir):
+            sockdir.ensure_private_dir(str(tmp_path / "pipe-web"))
+
+    def test_prepare_socket_removes_old_socket_but_not_files(self, tmp_path):
+        import socket as socketlib
+
+        from backend.core import sockdir
+
+        base = tmp_path / "run"
+        sockdir.ensure_private_dir(str(base))
+        old = socketlib.socket(socketlib.AF_UNIX)
+        old.bind(str(base / "a.sock"))
+        old.close()
+        sockdir.prepare_socket(str(base / "a.sock"))
+        assert not (base / "a.sock").exists()
+        (base / "b.sock").write_text("dane")
+        with pytest.raises(sockdir.UnsafeSocketDir):
+            sockdir.prepare_socket(str(base / "b.sock"))
+        assert (base / "b.sock").read_text() == "dane"
+
+    def test_web_bridge_refuses_foreign_socket_dir(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from backend.core import sockdir, webpublic
+
+        hijacked = tmp_path / "run" / "web"
+        hijacked.mkdir(parents=True)
+        monkeypatch.setattr(webpublic, "SOCKET_DIR", str(hijacked))
+        real = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: real + 1)
+        state = webpublic.State(host="pipe.example", port=443)
+        with pytest.raises(sockdir.UnsafeSocketDir):
+            asyncio.run(webpublic.start_bridge(state, str(tmp_path / "agent.sock")))
+
+    def test_compose_has_no_shared_tmp(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        for name in ("docker-compose.yml", "docker-compose.observe.yml"):
+            text = (root / name).read_text(encoding="utf-8")
+            assert "- /tmp:/tmp" not in text and "/run/pipe:/run/pipe" in text
+        assert "AGENT_SOCKET=/run/pipe/vps-agent.sock" in (root / "docker-compose.yml").read_text(encoding="utf-8")
