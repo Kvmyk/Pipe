@@ -357,9 +357,12 @@ class RemoteClient:
             request["attachments"] = attachments
         return await self._send(request)
 
-    async def send_confirm(self, confirmed: bool) -> list[dict]:
-        """Wysyła potwierdzenie/odmowę."""
-        return await self._send({"confirm": confirmed, "session_id": self.session_id})
+    async def send_confirm(self, confirmed: bool, confirm_id: str = "") -> list[dict]:
+        """Wysyła potwierdzenie/odmowę. `confirm_id` z ramki prosby: TAK dotyczy tylko tej operacji."""
+        request = {"confirm": confirmed, "session_id": self.session_id}
+        if confirm_id:
+            request["confirm_id"] = confirm_id
+        return await self._send(request)
 
     async def send_command(self, command: str, **fields) -> list[dict]:
         """Zadanie {"command": ...} — lista w docs/protocol.md."""
@@ -791,7 +794,7 @@ async def _handle_responses(
     responses: list[dict],
     client: RemoteClient,
 ) -> bool:
-    needs_confirm = False
+    needs_confirm, confirm_id = False, ""
 
     for resp in responses:
         text = resp.get("response", "")
@@ -800,7 +803,7 @@ async def _handle_responses(
             continue
         _print_response(text, status)
         if status == "confirm":
-            needs_confirm = True
+            needs_confirm, confirm_id = True, str(resp.get("confirm_id") or "")
 
     if needs_confirm:
         console.print()
@@ -818,7 +821,7 @@ async def _handle_responses(
         else:
             console.print(tr("[dim]✕ Odrzucone — nic nie zmieniam.[/dim]", "[dim]✕ Rejected — I change nothing.[/dim]"))
 
-        confirm_responses = await client.send_confirm(confirmed)
+        confirm_responses = await client.send_confirm(confirmed, confirm_id)
         await _handle_responses(confirm_responses, client)
         return True
 

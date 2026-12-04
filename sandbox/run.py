@@ -131,7 +131,8 @@ def converse(port: int, prompt: str, lang: str) -> dict:
         if not any(f.get("status") == "confirm" for f in frames) or confirmations >= MAX_CONFIRMATIONS:
             break
         confirmations += 1
-        frames = asyncio.run(request(port, {"confirm": True, "session_id": session}))
+        confirm_id = next((f.get("confirm_id", "") for f in reversed(frames) if f.get("status") == "confirm"), "")
+        frames = asyncio.run(request(port, {"confirm": True, "session_id": session, "confirm_id": confirm_id}))
     return {"answer": texts[-1] if texts else "", "transcript": texts, "confirmations": confirmations}
 
 

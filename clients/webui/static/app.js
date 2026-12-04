@@ -195,13 +195,13 @@
     turnBoxes = []; waitingRows = [];
   }
 
-  function showText(text, status) {
+  function showText(text, status, confirmId) {
     const raw = String(text || "").trim();
     if (!raw) return;
     sealSteps();                            // dalsze kroki po tej odpowiedzi trafia do nowego bloku, pod nia
     if (raw.startsWith("[PAMIEC]")) { add("note", t("memory") + ": " + stripTags(raw)); return; }
     // w potwierdzeniu znika tylko poczatkowy tag — komenda ma byc pokazana znak w znak, nawet gdy sama zawiera "[SUKCES]"
-    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(raw.replace("[POTWIERDZ]", "").trim()); return; }
+    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(raw.replace("[POTWIERDZ]", "").trim(), confirmId); return; }
     if (raw.startsWith("[OSTRZEZENIE]")) { add("note", t("warning") + ": " + stripTags(raw)); return; }
     const refused = raw.includes("[ODMOWA]"), failed = status === "error" || raw.includes("[BLAD]");
     const body = md(stripTags(raw));
@@ -340,7 +340,9 @@
     return body;
   }
 
-  function confirmCard(text) {
+  // `confirmId` — identyfikator tej jednej prosby (ramka `confirm_id`): TAK pod starsza karta nie wykona nowszej.
+  function confirmCard(text, confirmId) {
+    const answer = (confirm) => run(confirmId ? { confirm, confirm_id: confirmId } : { confirm });
     const card = el("div", "confirm");
     const title = el("div", "title");
     title.appendChild(icon("shield", 15));
@@ -363,8 +365,8 @@
       title.appendChild(more);
       pendingCard = null;
     };
-    yes.addEventListener("click", () => { settle(t("approved"), true); run({ confirm: true }); });
-    no.addEventListener("click", () => { settle(t("rejected")); run({ confirm: false }); });
+    yes.addEventListener("click", () => { settle(t("approved"), true); answer(true); });
+    no.addEventListener("click", () => { settle(t("rejected")); answer(false); });
     card.supersede = () => settle(t("superseded"));
     pendingCard = card;
     add("agent", card);
@@ -396,7 +398,7 @@
         const event = frame.event;
         if (event && event.type === "progress") { setWorking(event.text); activityStep(event); }
         else if (event && event.type === "activity") { const entry = await onActivity(event); if (entry) changed.push(entry); }
-        else if (frame.response) { showText(frame.response, frame.status); setWorking(t("working")); }
+        else if (frame.response) { showText(frame.response, frame.status, frame.confirm_id); setWorking(t("working")); }
         if (frame.data !== undefined && frame.data !== null && onData) onData(frame.data);
       });
     } catch (error) {

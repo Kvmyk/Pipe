@@ -131,6 +131,15 @@ def to_plain_text(text: str) -> str:
     return html.unescape(_ALLOWED_TAG.sub("", text))
 
 
+def confirm_id_of(responses: list[dict]) -> str:
+    """`confirm_id` ostatniej prosby o potwierdzenie ('' — brak albo nie nadaje sie do callback_data)."""
+    for resp in reversed(responses):
+        if resp.get("status") == "confirm":
+            value = str(resp.get("confirm_id") or "")
+            return value if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value) else ""
+    return ""
+
+
 def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
     """
     Zbiera tekst odpowiedzi z listy fragmentow.
@@ -141,6 +150,7 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
     parts: list[str] = []
     notices: list[str] = []
     needs_confirm = False
+    confirmation = ""
 
     for resp in responses:
         text = resp.get("response", "")
@@ -154,7 +164,8 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
                 continue
             if status == "confirm" or text.lstrip().startswith("[POTWIERDZ]"):
                 # bez podmian w tresci: komenda ma byc pokazana znak w znak, nawet gdy sama zawiera np. "[SUKCES]"
-                parts.append(confirm_text(text.lstrip()))
+                confirmation = confirm_text(text.lstrip())
+                parts.append(confirmation)
             else:
                 # Tagi statusowe -- tylko ODMOWA jest widoczna
                 # [SUKCES] -- usuniety calkowicie
@@ -171,6 +182,10 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
 
     def _with_notices(body: str) -> str:
         return "\n".join(notices + [body]) if notices else body
+
+    # Pod przyciskami TAK/NIE stoi zawsze ta prosba, ktorej dotycza — nigdy inny fragment odpowiedzi
+    if needs_confirm and confirmation:
+        return _with_notices(confirmation), True
 
     # Jeśli wiele części odpowiedzi, wybierz najbardziej zwięzłe podsumowanie
     # Preferuj fragmenty zawierające czytelne podsumowanie serwera.

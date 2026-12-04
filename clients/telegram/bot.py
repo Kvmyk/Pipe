@@ -87,6 +87,7 @@ from tg_format import (
     build_menu,
     collect_response_text,
     command_names,
+    confirm_id_of,
     feed_buttons,
     format_feed,
     format_feed_item,
@@ -210,8 +211,11 @@ class TelegramSocketClient:
             request["attachments"] = attachments      # [{name, mime, data(base64)}] — docs/protocol.md
         return self.stream(request)
 
-    def confirm(self, confirmed: bool) -> AsyncIterator[dict]:
-        return self.stream({"confirm": confirmed, "session_id": self.session_id})
+    def confirm(self, confirmed: bool, confirm_id: str = "") -> AsyncIterator[dict]:
+        request = {"confirm": confirmed, "session_id": self.session_id}
+        if confirm_id:
+            request["confirm_id"] = confirm_id          # TAK dotyczy tylko prosby spod tego przycisku
+        return self.stream(request)
 
     def command(self, command: str, **fields) -> AsyncIterator[dict]:
         return self.stream({"command": command, "session_id": self.session_id, "interface": self.interface, **fields})
@@ -270,12 +274,13 @@ def _is_admin(user_id: int | None) -> bool:
     return bool(user_id) and user_id in ALLOWED_USER_IDS
 
 
-def _confirm_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    """Tworzy klawiature inline z przyciskami TAK/NIE."""
+def _confirm_keyboard(user_id: int, confirm_id: str = "") -> InlineKeyboardMarkup:
+    """Tworzy klawiature inline z przyciskami TAK/NIE: `confirm:yes|no:<user>:<confirm_id>` (do 64 bajtow)."""
+    suffix = f"{user_id}:{confirm_id}" if confirm_id else str(user_id)
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(tr("✅ TAK, wykonaj", "✅ YES, run it"), callback_data=f"confirm:yes:{user_id}"),
-            InlineKeyboardButton(tr("NIE", "NO"), callback_data=f"confirm:no:{user_id}"),
+            InlineKeyboardButton(tr("✅ TAK, wykonaj", "✅ YES, run it"), callback_data=f"confirm:yes:{suffix}"),
+            InlineKeyboardButton(tr("NIE", "NO"), callback_data=f"confirm:no:{suffix}"),
         ]
     ])
 
@@ -435,7 +440,7 @@ async def _consume(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: in
     text, needs_confirm = collect_response_text(responses)
     if text:
         # HTML Telegrama: resztki Markdowna -> tagi, komendy w backtickach doslownie
-        markup = _confirm_keyboard(user_id) if needs_confirm and _is_admin(user_id) else None
+        markup = _confirm_keyboard(user_id, confirm_id_of(responses)) if needs_confirm and _is_admin(user_id) else None
         await _send_html(bot, chat_id, to_telegram_html(text), markup)
 
 
@@ -1223,7 +1228,7 @@ async def _handle_feed_callback(update: Update, context: ContextTypes.DEFAULT_TY
             text, needs_confirm = collect_response_text(frames)
             result = next((f.get("data") for f in reversed(frames) if isinstance(f.get("data"), dict)), None)
             if text:
-                markup = _confirm_keyboard(user.id) if needs_confirm and _is_admin(user.id) else None
+                markup = _confirm_keyboard(user.id, confirm_id_of(frames)) if needs_confirm and _is_admin(user.id) else None
                 await _send_html(context.bot, chat_id, to_telegram_html(text), markup)
             elif result and result.get("text"):
                 await _send_html(context.bot, chat_id, format_listing("", result["text"]))
@@ -1639,9 +1644,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     await query.answer()
-    # Format: "confirm:yes|no:user_id"
+    # Format: "confirm:yes|no:user_id:confirm_id" (bez confirm_id — przycisk sprzed aktualizacji, backend odmowi TAK)
     parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "confirm":
+    if len(parts) not in (3, 4) or parts[0] != "confirm":
         return
     try:
         requesting_user_id = int(parts[2])
@@ -1667,7 +1672,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
         await query.message.reply_text(verdict, parse_mode=ParseMode.HTML)
     await _backend_call(update, context, _run_and_reply(
-        context, query.message.chat_id, user.id, get_client(user.id).confirm(confirmed)))
+        context, query.message.chat_id, user.id, get_client(user.id).confirm(confirmed, "".join(parts[3:]))))
 
 
 # --- Komendy pamieci agenta ---

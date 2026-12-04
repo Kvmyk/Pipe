@@ -581,3 +581,99 @@ class TestWindowsInstallerToken:
         assert result.returncode == 0 and token.read_text().strip() == "tajny-token", result.stdout + result.stderr
         rights = subprocess.run(["icacls", str(token)], capture_output=True, text=True).stdout
         assert "(I)" not in rights and rights.count(":(") == 1, rights
+
+
+# ─── confirm_id: TAK dotyczy tylko tej operacji, ktora bylo widac ───────────
+
+NONCE = "0123456789abcdef"
+
+
+def confirm_frame(command: str = "mkdir /srv/x", confirm_id: str = NONCE) -> dict:
+    return {"response": confirmation(command), "status": "confirm", "confirm_id": confirm_id, "done": False}
+
+
+CONFIRM_ID_JS = DOM_SHIM + r"""
+vm.createContext(base);
+const sent = [], cards = [];
+base.sealSteps = () => {}; base.add = (cls, node) => cards.push(node); base.run = (payload) => sent.push(payload);
+base.pendingCard = null;
+vm.runInContext(slice("function showText", "// Ikony interfejsu"), base);
+vm.runInContext(slice("const FUSE_HEAD", "function showAttachment"), base);
+for (const [id, label] of [[data.id, "yes"], [data.id, "no"], [undefined, "yes"]]) {
+  base.showText(data.message, "confirm", id);
+  find(cards[cards.length - 1], (n) => n.tag === "button" && n.textContent === label, [])[0].listeners.click();
+}
+console.log(JSON.stringify({ sent }));
+"""
+
+
+class TestConfirmId:
+
+    def test_web_sends_the_id_of_the_clicked_card(self, tmp_path):
+        sent = node(tmp_path, CONFIRM_ID_JS, {"message": confirmation("mkdir /srv/x"), "id": NONCE})["sent"]
+        assert sent == [{"confirm": True, "confirm_id": NONCE}, {"confirm": False, "confirm_id": NONCE},
+                        {"confirm": True}]
+        app = (ROOT / "clients" / "webui" / "static" / "app.js").read_text(encoding="utf-8")
+        assert "showText(frame.response, frame.status, frame.confirm_id)" in app
+
+    @pytest.mark.parametrize("answer,expected", [(True, True), (False, False)])
+    def test_cli_returns_the_id(self, monkeypatch, answer, expected):
+        pytest.importorskip("rich")
+        import asyncio
+
+        import cli
+        from rich.console import Console
+
+        monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=200, theme=cli.PIPE_THEME))
+        monkeypatch.setattr(cli.Confirm, "ask", classmethod(lambda cls, *a, **k: answer))
+        client, sent = cli.RemoteClient("s"), []
+
+        async def send(data):
+            sent.append(data)
+            return []
+        monkeypatch.setattr(client, "_send", send)
+        asyncio.run(cli._handle_responses([confirm_frame()], client))
+        assert sent == [{"confirm": expected, "session_id": "s", "confirm_id": NONCE}]
+
+    def test_telegram_buttons_carry_the_id_back(self, monkeypatch):
+        pytest.importorskip("telegram")
+        import asyncio
+        from types import SimpleNamespace
+
+        import bot
+        user = 9_999_999_999_999
+        monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {user})
+        yes, no = bot._confirm_keyboard(user, NONCE).inline_keyboard[0]
+        assert yes.callback_data == f"confirm:yes:{user}:{NONCE}" and no.callback_data == f"confirm:no:{user}:{NONCE}"
+        assert len(yes.callback_data.encode()) <= 64
+
+        sent = []
+
+        async def run_and_reply(context, chat_id, user_id, frames):
+            pass
+        client = bot.TelegramSocketClient("/nie/ma", "s")
+        monkeypatch.setattr(client, "stream", lambda data: sent.append(data))
+        monkeypatch.setattr(bot, "get_client", lambda user_id: client)
+        monkeypatch.setattr(bot, "_run_and_reply", run_and_reply)
+
+        async def nothing(*args, **kwargs):
+            pass
+        for data in (yes.callback_data, f"confirm:no:{user}"):
+            query = SimpleNamespace(data=data, answer=nothing, edit_message_text=nothing,
+                                    message=SimpleNamespace(text_html="x", chat_id=1, reply_text=nothing))
+            update = SimpleNamespace(effective_user=SimpleNamespace(id=user),
+                                     effective_chat=SimpleNamespace(type="private"), callback_query=query)
+            asyncio.run(bot.handle_callback(update, None))
+        assert sent == [{"confirm": True, "session_id": "s", "confirm_id": NONCE}, {"confirm": False, "session_id": "s"}]
+
+    def test_telegram_text_under_the_buttons_is_the_request_with_that_id(self):
+        frames = [confirm_frame(), {"response": "To tylko komentarz.", "status": "ok", "done": False}]
+        text, needs_confirm = tg_format.collect_response_text(frames)
+        assert needs_confirm and "mkdir /srv/x" in text and "komentarz" not in text
+        assert tg_format.confirm_id_of(frames) == NONCE
+        assert tg_format.confirm_id_of([confirm_frame(confirm_id="a:b")]) == ""
+        assert tg_format.confirm_id_of([{"status": "ok", "confirm_id": NONCE}]) == ""
+
+    def test_sandbox_eval_confirms_with_the_id(self):
+        source = (ROOT / "sandbox" / "run.py").read_text(encoding="utf-8")
+        assert '"confirm_id": confirm_id' in source
