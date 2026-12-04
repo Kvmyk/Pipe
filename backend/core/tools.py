@@ -164,8 +164,8 @@ TOOLS: list[dict] = [
         "Warsztat: projekty w katalogu warsztatu (sciezka w sekcji SRODOWISKO) — repozytoria, male aplikacje i Twoje "
         "skrypty. Uzyj, gdy uzytkownik prosi: 'sklonuj i uruchom', 'postaw te aplikacje', 'co robi to repo', "
         "'napisz skrypt, ktory...'. W warsztacie dzialasz sam, bez pytania: list, create, clone, inspect, exec "
-        "(komenda w jednorazowym, izolowanym kontenerze widzacym tylko katalog projektu jako /work: instalacja "
-        "zaleznosci, testy, build, Twoje skrypty), logs, stop, start, pull — a pliki projektu piszesz write_file. "
+        "(komenda w jednorazowym, izolowanym kontenerze bez sieci widzacym tylko katalog projektu jako /work: testy, "
+        "build, Twoje skrypty; z network=true — instalacja zaleznosci — po zgodzie), logs, stop, start, pull — a pliki projektu piszesz write_file. "
         "run (usluga na stale: kontener pipe-<nazwa>, port tylko na 127.0.0.1) i remove pytaja raz. Kolejnosc: clone "
         "-> inspect (co to jest i jak to uruchomic) -> run -> logs. Gdy inspect nie wie, jak uruchomic, napisz "
         "Dockerfile w katalogu projektu i run strategy=dockerfile.",
@@ -182,6 +182,9 @@ TOOLS: list[dict] = [
             "image": {"type": "string",
                       "description": "Dla exec: obraz, np. python:3.12-slim, node:22-bookworm-slim, golang:1.23 "
                                      "(domyslnie wedlug stosu projektu)."},
+            "network": {"type": "boolean",
+                        "description": "Dla exec: true, gdy komenda potrzebuje internetu (npm install, pip install, "
+                                       "git clone) — wtedy pyta o zgode. Domyslnie kontener jest bez sieci."},
             "strategy": {"type": "string", "enum": ["auto", "compose", "dockerfile", "node", "python", "static"],
                          "description": "Dla run: sposob uruchomienia (domyslnie auto — z inspect)."},
             "port": {"type": "integer",

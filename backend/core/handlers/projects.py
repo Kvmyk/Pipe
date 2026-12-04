@@ -4,8 +4,10 @@ Handlery warsztatu (`project`, core/projects.py) i narzedzi na zadanie (`load_to
 W warsztacie Pipe dziala sam: klonowanie, rozpoznanie, komendy w izolowanym kontenerze, logi, zatrzymanie i
 wznowienie nie pytaja o zgode (WORKSPACE_AUTONOMY=1). Wyjatki:
   - `run` (usluga na stale, porty, zasoby serwera) i `remove` (usuwa katalog) — jedno potwierdzenie z planem,
+  - `exec` dziala domyslnie BEZ sieci (`--network none`); `network=true` (instalacja zaleznosci) zawsze pyta —
+    kontener z internetem to kanal wyniesienia danych, a injekcja z logu albo pliku nie ustawia web_tainted,
   - `exec`, gdy w tej turze model czytal tresc z zewnatrz (README sklonowanego repozytorium, strona z internetu):
-    jak przy YOLO — prompt injection nie moze sam uruchomic kodu z dostepem do sieci,
+    jak przy YOLO — prompt injection nie moze sam uruchomic kodu,
   - tryb obserwacji i rola viewer — odmowa z gory (agent.py, OBSERVE/VIEWER_WRITE_OPERATIONS).
 """
 
@@ -159,13 +161,31 @@ async def handle_project(agent: Any, session: Session, tool_call: Any, args: dic
         if operation == "exec":
             command = str(args.get("command", "") or "").strip()
             image = projects.exec_image(project, str(args.get("image", "") or "").strip())
+            network = args.get("network") is True or str(args.get("network", "")).strip().lower() in ("true", "1", "yes")
 
             async def run_exec() -> str:
-                output, code = await projects.sandbox_exec(cfg, project, command, image=image)
+                if network:
+                    output, code = await projects.sandbox_exec(cfg, project, command, image=image, network=True)
+                else:
+                    output, code = await projects.sandbox_exec(cfg, project, command, image=image)
                 return f"{output}\nEXIT CODE: {code}"
 
             if not command:
                 reply(session, tool_call, tr("Blad: pusta komenda.", "Error: empty command."))
+                return
+            if network:
+                # Kontener z internetem wykonuje komende wybrana przez model — to kanal wyniesienia danych, ktore model
+                # widzial (takze po injekcji z logu albo pliku, ktore nie ustawiaja web_tainted). Zawsze po zgodzie.
+                session.pending_confirmation = ConfirmationRequest(
+                    tool_call_id=tool_call.id, tool_name="project",
+                    command=f"[{project.name}/{image} +{tr('siec', 'network')}] {command}",
+                    classification="confirm", action=run_exec, auto=False)
+                yield tr(f"[POTWIERDZ] Komenda z dostepem do internetu w kontenerze projektu {project.name} wymaga "
+                         f"potwierdzenia: {as_code(command)}\nObraz {image}, widzi tylko {project.path} (jako /work), "
+                         "ale moze wyslac dane do dowolnego adresu w sieci.",
+                         f"[POTWIERDZ] A command with internet access in the container of project {project.name} "
+                         f"requires confirmation: {as_code(command)}\nImage {image}, it sees only {project.path} (as "
+                         "/work), but it can send data to any address on the network.")
                 return
             if cfg.autonomy and not session.web_tainted:
                 yield Progress(tr(f"piaskownica {project.name} ({image}): {command[:160]}",

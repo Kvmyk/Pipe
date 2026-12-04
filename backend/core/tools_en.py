@@ -214,8 +214,9 @@ TRANSLATIONS: dict[str, tuple[str, dict[str, str]]] = {
         "Workshop: projects in the workshop directory (path in the ENVIRONMENT section) — repositories, small apps and "
         "your own scripts. Use it when the user asks: 'clone and run', 'set up this app', 'what does this repo do', "
         "'write a script that...'. In the workshop you act on your own, without asking: list, create, clone, inspect, "
-        "exec (a command in a one-off, isolated container that sees only the project directory as /work: installing "
-        "dependencies, tests, builds, your scripts), logs, stop, start, pull — and you write the project files with "
+        "exec (a command in a one-off, isolated container without network that sees only the project directory as "
+        "/work: tests, builds, your scripts; with network=true — installing dependencies — after approval), logs, "
+        "stop, start, pull — and you write the project files with "
         "write_file. run (a long-running service: container pipe-<name>, port on 127.0.0.1 only) and remove ask once. "
         "Order: clone -> inspect (what it is and how to run it) -> run -> logs. When inspect does not know how to run "
         "it, write a Dockerfile in the project directory and run with strategy=dockerfile.",
@@ -224,6 +225,8 @@ TRANSLATIONS: dict[str, tuple[str, dict[str, str]]] = {
          "command": "For exec: a shell command in the project directory, e.g. 'npm test', 'python3 report.py'.",
          "image": "For exec: an image, e.g. python:3.12-slim, node:22-bookworm-slim, golang:1.23 (by default from the "
                   "project's stack).",
+         "network": "For exec: true when the command needs the internet (npm install, pip install, git clone) — then "
+                    "it asks for approval. By default the container has no network.",
          "strategy": "For run: how to run it (auto by default — from inspect).",
          "port": "For run: the port the app listens on inside the container (by default from inspect)."}),
     "load_tools": (
