@@ -50,8 +50,20 @@ if ($AgentToken) {
     $PipeDir = if ($env:PIPE_HOME) { $env:PIPE_HOME } else { Join-Path $env:USERPROFILE ".pipe" }
     New-Item -ItemType Directory -Path $PipeDir -Force | Out-Null
     $TokenPath = Join-Path $PipeDir "token"
-    Set-Content -Path $TokenPath -Value $AgentToken -Encoding ASCII
-    icacls $TokenPath /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    # Najpierw pusty plik z prawami tylko dla biezacego uzytkownika, dopiero potem token. Plik powstaje od nowa,
+    # zeby nie zostaly jawne uprawnienia starego. Gdy ktorys krok zawiedzie, tokenu nie zapisujemy.
+    try {
+        if (Test-Path -LiteralPath $TokenPath) { Remove-Item -LiteralPath $TokenPath -Force -ErrorAction Stop }
+        New-Item -ItemType File -Path $TokenPath -ErrorAction Stop | Out-Null
+        $Account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        icacls $TokenPath /inheritance:r /grant:r "${Account}:F" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls: $LASTEXITCODE" }
+        Set-Content -LiteralPath $TokenPath -Value $AgentToken -Encoding ASCII -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $TokenPath -Force -ErrorAction SilentlyContinue
+        Write-Host ((T "BLAD: nie moge bezpiecznie zapisac tokenu w" "ERROR: cannot save the token safely in") + " $TokenPath ($_)") -ForegroundColor Red
+        exit 1
+    }
     Write-Host ((T "Token zapisano w" "Token saved in") + " $TokenPath") -ForegroundColor Cyan
 }
 

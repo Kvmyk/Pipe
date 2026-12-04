@@ -47,6 +47,9 @@ _ALLOWED_TAG = re.compile(
 _CODE_BLOCK = re.compile(r"(`{3,})[\w-]*\n(.*?)\n?\1(?!`)", re.DOTALL)
 _INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
+_ANCHOR = re.compile(r"""<a\s[^<>]*?href\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s<>"']+))[^<>]*>(.*?)</a\s*>""",
+                     re.IGNORECASE | re.DOTALL)
+_ANCHOR_TAG = re.compile(r"</?a[\s>]", re.IGNORECASE)
 
 TELEGRAM_MAX_LENGTH = 4000
 
@@ -61,6 +64,8 @@ def _sanitize_html(text: str) -> str:
     out: list[str] = []
     pos = 0
     for match in _ALLOWED_TAG.finditer(text):
+        if _ANCHOR_TAG.match(match.group(0)):
+            continue                    # linku z tekstu nie przepuszczamy — zostanie pokazany doslownie
         out.append(_escape_text(text[pos:match.start()]))
         out.append(match.group(0))
         pos = match.end()
@@ -94,6 +99,16 @@ def to_telegram_html(text: str, allow_tags: bool = True) -> str:
     text = _CODE_BLOCK.sub(_stash("pre"), text)
     text = _INLINE_CODE.sub(_stash("code"), text)
 
+    if allow_tags:
+        # <a href> -> "tekst (adres)": widac, dokad prowadzi; adres odlozony jak kod, zeby Markdown go nie zmienil
+        def _show_target(match: re.Match[str]) -> str:
+            url = html.unescape(next(g for g in match.group(1, 2, 3) if g is not None))
+            code.append(html.escape(url, quote=False))
+            stashed, label = f"\x00{len(code) - 1}\x00", match.group(4)
+            return stashed if html.unescape(label).strip() == url else f"{label} ({stashed})"
+
+        text = _ANCHOR.sub(_show_target, text)
+
     if not allow_tags:
         text = html.escape(text, quote=False)
         text = _VULN_LINK.sub(r'<a href="\2">\1</a>', text)
@@ -116,6 +131,15 @@ def to_plain_text(text: str) -> str:
     return html.unescape(_ALLOWED_TAG.sub("", text))
 
 
+def confirm_id_of(responses: list[dict]) -> str:
+    """`confirm_id` ostatniej prosby o potwierdzenie ('' — brak albo nie nadaje sie do callback_data)."""
+    for resp in reversed(responses):
+        if resp.get("status") == "confirm":
+            value = str(resp.get("confirm_id") or "")
+            return value if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value) else ""
+    return ""
+
+
 def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
     """
     Zbiera tekst odpowiedzi z listy fragmentow.
@@ -126,6 +150,7 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
     parts: list[str] = []
     notices: list[str] = []
     needs_confirm = False
+    confirmation = ""
 
     for resp in responses:
         text = resp.get("response", "")
@@ -137,22 +162,30 @@ def collect_response_text(responses: list[dict]) -> tuple[str, bool]:
             if text.lstrip().startswith("[PAMIEC]"):
                 notices.append(tr("<b>Pamiec:</b> ", "<b>Memory:</b> ") + text.split("]", 1)[1].strip())
                 continue
-            # Tagi statusowe -- tylko ODMOWA jest widoczna
-            # [SUKCES] -- usuniety calkowicie
-            text = text.replace("[SUKCES]", "")
-            text = text.replace("[BLAD]", tr("<b>BLAD:</b>", "<b>ERROR:</b>"))
-            if "[POTWIERDZ]" in text:
-                text = confirm_text(text)
-            text = text.replace("[ODMOWA]", tr("<b>ODMOWA:</b>", "<b>REFUSED:</b>"))
-            if lang() == "en":
-                text = text.replace("[OSTRZEZENIE]", "<b>WARNING:</b>")
-
-            parts.append(text)
+            if status == "confirm" or text.lstrip().startswith("[POTWIERDZ]"):
+                # bez podmian w tresci: komenda ma byc pokazana znak w znak, nawet gdy sama zawiera np. "[SUKCES]"
+                confirmation = confirm_text(text.lstrip())
+                parts.append(confirmation)
+            else:
+                # Tagi statusowe -- tylko ODMOWA jest widoczna
+                # [SUKCES] -- usuniety calkowicie
+                text = text.replace("[SUKCES]", "")
+                text = text.replace("[BLAD]", tr("<b>BLAD:</b>", "<b>ERROR:</b>"))
+                if "[POTWIERDZ]" in text:
+                    text = confirm_text(text)
+                text = text.replace("[ODMOWA]", tr("<b>ODMOWA:</b>", "<b>REFUSED:</b>"))
+                if lang() == "en":
+                    text = text.replace("[OSTRZEZENIE]", "<b>WARNING:</b>")
+                parts.append(text)
         if status == "confirm":
             needs_confirm = True
 
     def _with_notices(body: str) -> str:
         return "\n".join(notices + [body]) if notices else body
+
+    # Pod przyciskami TAK/NIE stoi zawsze ta prosba, ktorej dotycza — nigdy inny fragment odpowiedzi
+    if needs_confirm and confirmation:
+        return _with_notices(confirmation), True
 
     # Jeśli wiele części odpowiedzi, wybierz najbardziej zwięzłe podsumowanie
     # Preferuj fragmenty zawierające czytelne podsumowanie serwera.
@@ -179,6 +212,28 @@ _CONFIRM_LEAD = re.compile(r"^(?P<subject>.*?)\s+(?:wymaga potwierdzenia|require
 _FUSE_HEAD = re.compile(r"^(Bezpiecznik|Safety fuse):\s*$", re.MULTILINE)
 
 
+_FENCE_OPEN = re.compile(r"^\s*(?P<fence>`{3,})\s*[\w+-]*\s*$")
+
+
+def _fuse_start(lines: list[str]) -> int:
+    """
+    Naglowek planu bezpiecznika: ostatni POZA blokami kodu (-1 = brak). "Safety fuse:" wewnatrz komendy albo
+    podgladu to ich tresc, ktora ma zostac tam, gdzie jest, znak w znak.
+    """
+    fence, found = "", -1
+    for index, line in enumerate(lines):
+        if fence:
+            if line.strip().startswith(fence):
+                fence = ""
+            continue
+        opened = _FENCE_OPEN.match(line)
+        if opened:
+            fence = opened["fence"]
+        elif _FUSE_HEAD.match(line.strip()):
+            found = index
+    return found
+
+
 def confirm_text(text: str) -> str:
     """
     "[POTWIERDZ] Operacja wymaga potwierdzenia: `cmd`" -> "🔐 <b>Potrzebuje Twojej zgody</b>" + komenda w osobnej linii.
@@ -197,12 +252,12 @@ def confirm_text(text: str) -> str:
             lines.append(tail)
     else:
         lines.append(first)
-    in_fuse = False
-    for line in rest.strip("\n").split("\n") if rest.strip() else []:
-        head = _FUSE_HEAD.match(line.strip())
-        if head:
+    tail_lines = rest.strip("\n").split("\n") if rest.strip() else []
+    at, in_fuse = _fuse_start(tail_lines), False
+    for index, line in enumerate(tail_lines):
+        if index == at:
             in_fuse = True
-            lines.append(f"\n<b>{head.group(1)}</b>")
+            lines.append(f"\n<b>{line.strip().rstrip(':')}</b>")
         elif in_fuse and line.startswith("- "):
             lines.append("• " + line[2:])            # tylko wiersze planu — linie diffa w podgladzie zostaja nietkniete
         else:
@@ -935,17 +990,29 @@ def reminder_recipients(event: dict, admins: set[int], viewers: set[int]) -> lis
     return sorted(admins)
 
 
+# Znaki sterujace, przelaczniki kierunku pisma i znaki zerowej szerokosci — jak backend/core/text.py.
+_HIDDEN_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def visible(text: str) -> str:
+    """Zamienia niewidoczne/sterujace znaki na zapis \\xNN (\\n i \\t zostaja)."""
+    return _HIDDEN_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def format_approval(event: dict) -> str:
-    """Prosba o zgode dla zewnetrznego agenta (MCP) — komenda doslownie, plan bezpiecznika."""
-    agent = html.escape(str(event.get("requested_by", "?")))
-    target = html.escape(str(event.get("target", "local")))
+    """Prosba o zgode dla zewnetrznego agenta (MCP) — komenda i powod (tekst od niego) doslownie, plan bezpiecznika."""
+    def field(name: str, default: str = "") -> str:
+        return html.escape(visible(str(event.get(name) or default)), quote=False)
+
+    agent, target = field("requested_by", "?"), field("target", "local")
     lines = [tr(f"<b>ZGODA</b> — agent <code>{agent}</code> chce wykonac na celu <code>{target}</code>:",
                 f"<b>APPROVAL</b> — agent <code>{agent}</code> wants to run on target <code>{target}</code>:"),
-             f"<pre>{html.escape(str(event.get('command', '')))}</pre>"]
+             f"<pre>{field('command')}</pre>"]
     if event.get("reason"):
-        lines.append(f"<i>{tr('Powod', 'Reason')}: {html.escape(str(event['reason']))}</i>")
+        lines.append(tr("Powod (napisal go agent):", "Reason (written by the agent):"))
+        lines.append(f"<pre>{field('reason')}</pre>")
     if event.get("plan"):
-        lines.append(html.escape(str(event["plan"])))
+        lines.append(field("plan"))
     lines.append(tr("<i>Zgoda wygasa po 30 minutach.</i>", "<i>The approval expires after 30 minutes.</i>"))
     return "\n".join(lines)
 

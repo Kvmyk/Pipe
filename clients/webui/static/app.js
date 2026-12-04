@@ -5,7 +5,7 @@
   const config = JSON.parse(document.getElementById("pipe-config").textContent || "{}");
   const { t } = window.PipeI18n;
   window.PipeI18n.setLang(config.lang);
-  const { render: md, el, diffBlock } = window.PipeMd;
+  const { render: md, el, diffBlock, visible } = window.PipeMd;
   const $ = (id) => document.getElementById(id);
   let session = config.session || String(Date.now());
   // Po zmianie jezyka strona odswieza sie w nowym — rozmowa z agentem (sesja) zostaje ta sama.
@@ -195,12 +195,13 @@
     turnBoxes = []; waitingRows = [];
   }
 
-  function showText(text, status) {
+  function showText(text, status, confirmId) {
     const raw = String(text || "").trim();
     if (!raw) return;
     sealSteps();                            // dalsze kroki po tej odpowiedzi trafia do nowego bloku, pod nia
     if (raw.startsWith("[PAMIEC]")) { add("note", t("memory") + ": " + stripTags(raw)); return; }
-    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(stripTags(raw)); return; }
+    // w potwierdzeniu znika tylko poczatkowy tag — komenda ma byc pokazana znak w znak, nawet gdy sama zawiera "[SUKCES]"
+    if (status === "confirm" || raw.includes("[POTWIERDZ]")) { confirmCard(raw.replace("[POTWIERDZ]", "").trim(), confirmId); return; }
     if (raw.startsWith("[OSTRZEZENIE]")) { add("note", t("warning") + ": " + stripTags(raw)); return; }
     const refused = raw.includes("[ODMOWA]"), failed = status === "error" || raw.includes("[BLAD]");
     const body = md(stripTags(raw));
@@ -258,10 +259,23 @@
   const FUSE_HEAD = /^(Bezpiecznik|Safety fuse):\s*$/;
   const CONFIRM_LEAD = /^(.*?)\s+(?:wymaga potwierdzenia|requires confirmation)\s*[:.]?\s*(.*)$/i;
   const GENERIC_SUBJECT = /^(operacja|operation|komenda|command)$/i;
+  const FENCE_OPEN = /^\s*(`{3,})\s*[\w+-]*\s*$/;
+  // Naglowek planu bezpiecznika: ostatni POZA blokami kodu. "Safety fuse:" wewnatrz komendy albo podgladu to ich
+  // tresc — inaczej linie komendy znikalyby z karty i ladowaly w panelu planu.
+  function fuseStart(lines) {
+    let fence = "", found = -1;
+    lines.forEach((line, index) => {
+      if (fence) { if (line.trim().startsWith(fence)) fence = ""; return; }
+      const open = line.match(FENCE_OPEN);
+      if (open) fence = open[1];
+      else if (FUSE_HEAD.test(line.trim())) found = index;
+    });
+    return found;
+  }
   function confirmBody(text) {
     const lines = text.split("\n"), rows = [];
     let head = "";
-    const at = lines.findIndex((line) => FUSE_HEAD.test(line.trim()));
+    const at = fuseStart(lines);
     if (at >= 0) {
       head = lines[at].trim().replace(/:$/, "");
       let end = at + 1;
@@ -312,7 +326,23 @@
     return box;
   }
 
-  function confirmCard(text) {
+  // Zgoda dla zewnetrznego agenta (MCP): komenda i powod to tekst od niego — doslownie, bez Markdowna.
+  function approvalBody(item) {
+    const body = el("div", "body");
+    body.appendChild(el("p", "", t("approvalTarget") + ": " + visible(item.target || "local")));
+    body.appendChild(el("code", "cmd-line", visible(item.command)));
+    if (item.reason) {
+      body.appendChild(el("p", "", t("approvalReason") + ":"));
+      body.appendChild(el("pre", "", visible(item.reason)));
+    }
+    const plan = visible(item.plan).split("\n");
+    if (item.plan) body.appendChild(fuseBlock(plan[0].replace(/:$/, ""), plan.slice(1).map((row) => row.replace(/^- /, ""))));
+    return body;
+  }
+
+  // `confirmId` — identyfikator tej jednej prosby (ramka `confirm_id`): TAK pod starsza karta nie wykona nowszej.
+  function confirmCard(text, confirmId) {
+    const answer = (confirm) => run(confirmId ? { confirm, confirm_id: confirmId } : { confirm });
     const card = el("div", "confirm");
     const title = el("div", "title");
     title.appendChild(icon("shield", 15));
@@ -335,8 +365,8 @@
       title.appendChild(more);
       pendingCard = null;
     };
-    yes.addEventListener("click", () => { settle(t("approved"), true); run({ confirm: true }); });
-    no.addEventListener("click", () => { settle(t("rejected")); run({ confirm: false }); });
+    yes.addEventListener("click", () => { settle(t("approved"), true); answer(true); });
+    no.addEventListener("click", () => { settle(t("rejected")); answer(false); });
     card.supersede = () => settle(t("superseded"));
     pendingCard = card;
     add("agent", card);
@@ -368,7 +398,7 @@
         const event = frame.event;
         if (event && event.type === "progress") { setWorking(event.text); activityStep(event); }
         else if (event && event.type === "activity") { const entry = await onActivity(event); if (entry) changed.push(entry); }
-        else if (frame.response) { showText(frame.response, frame.status); setWorking(t("working")); }
+        else if (frame.response) { showText(frame.response, frame.status, frame.confirm_id); setWorking(t("working")); }
         if (frame.data !== undefined && frame.data !== null && onData) onData(frame.data);
       });
     } catch (error) {
@@ -1054,7 +1084,7 @@
       case "routine": return t("routine") + " " + event.name + " — " + event.status;
       case "digest": case "welcome": return event.title || t("report");
       case "investigation": return t("investigation") + " — " + (event.title || "");
-      case "approval": return t("approval") + ": " + (event.command || "");
+      case "approval": return t("approval") + ": " + visible(event.command).replace(/\n/g, " ⏎ ");
       case "insight": case "notice": case "login": return event.title || "";
       default: return event.type;
     }
@@ -1693,9 +1723,9 @@
       pending.forEach((item) => {
         const card = el("div", "confirm"), title = el("div", "title");
         title.appendChild(el("span", "tag warn", t("approval")));
-        title.appendChild(document.createTextNode(item.requested_by || ""));
+        title.appendChild(document.createTextNode(visible(item.requested_by)));
         card.appendChild(title);
-        card.appendChild(md("`" + (item.target || "local") + "`: `" + String(item.command || "").replace(/`/g, "'") + "`" + (item.reason ? "\n\n" + item.reason : "") + (item.plan ? "\n\n" + item.plan : "")));
+        card.appendChild(approvalBody(item));
         const actions = el("div", "actions"), yes = el("button", "btn yes", t("yes")), no = el("button", "btn no", t("no"));
         actions.appendChild(yes); actions.appendChild(no); card.appendChild(actions);
         const decide = async (decision) => {

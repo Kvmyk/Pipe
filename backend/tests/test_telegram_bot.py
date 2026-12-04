@@ -76,6 +76,7 @@ def test_stream_sends_photo_progress_and_confirm_keyboard(monkeypatch):
 def test_viewer_never_gets_confirm_keyboard(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {1})
     monkeypatch.setattr(bot, "VIEWER_USER_IDS", {42})
+    monkeypatch.setattr(bot, "AGENT_VIEWER_TOKEN", "viewer-token")
     context = Context()
     asyncio.run(bot._run_and_reply(context, 1, 42, frames(
         {"response": "[POTWIERDZ] Operacja wymaga potwierdzenia: `rm x`", "status": "confirm", "done": False},
@@ -351,6 +352,7 @@ def test_vuln_alert_patch_button_patches_right_away(monkeypatch):
     monkeypatch.setattr(bot, "_send_html", fake_send)
     monkeypatch.setattr(bot, "ALLOWED_USER_IDS", {1})
     monkeypatch.setattr(bot, "VIEWER_USER_IDS", {7})
+    monkeypatch.setattr(bot, "AGENT_VIEWER_TOKEN", "viewer-token")
     monkeypatch.setattr(bot, "get_client", lambda user_id: Client())
     app = type("App", (), {"bot": None})()
     asyncio.run(bot._broadcast(app, {"type": "alert", "id": "v1", "key": "vuln:system", "severity": "critical",

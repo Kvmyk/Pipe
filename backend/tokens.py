@@ -52,6 +52,40 @@ def load() -> list[dict]:
         return []
 
 
+def _closed_marker() -> Path:
+    return tokens_path().with_name("tokens.closed")
+
+
+def _close_open_mode(entries: list) -> bool:
+    """
+    Token klienta (nie urzadzenia `pipe web`) wylacza tryb otwarty na stale: odwolanie ostatniego nie moze po cichu
+    oddac roli admina kazdemu. Zwraca True, gdy wsrod wpisow byl taki token.
+    """
+    if all(str((t or {}).get("name", "") if isinstance(t, dict) else "").startswith("web-") for t in entries):
+        return False
+    marker = _closed_marker()
+    if not marker.exists():
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch(mode=0o600)
+        except OSError:
+            pass                          # np. katalog tylko do odczytu — wpis w tokens.json i tak zamyka tryb
+    return True
+
+
+def had_client_tokens() -> bool:
+    """Czy tokeny klientow istnieja albo istnialy. Nieczytelny lub uszkodzony tokens.json liczy sie jak "tak"."""
+    if _closed_marker().exists():
+        return True
+    try:
+        raw = json.loads(tokens_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(raw, list) or _close_open_mode(raw)
+
+
 def _save(entries: list[dict]) -> None:
     path = tokens_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,6 +110,7 @@ def add(name: str, role: str, *, extra: dict | None = None) -> str:
              "created": time.strftime("%Y-%m-%d %H:%M")}
     entries.append(entry)
     _save(entries)
+    _close_open_mode(entries)
     return token
 
 
@@ -95,6 +130,7 @@ def revoke(name: str) -> bool:
     kept = [t for t in entries if t.get("name") != (name or "").strip().lower()]
     if len(kept) == len(entries):
         return False
+    _close_open_mode(entries)             # takze tokeny sprzed znacznika
     _save(kept)
     return True
 
@@ -143,6 +179,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if revoke(args.name):
         print(tr(f"Odwolano token {args.name}.", f"Revoked token {args.name}."))
+        if had_client_tokens() and all(str(t.get("name", "")).startswith("web-") for t in load()):
+            print(tr("Nie zostal zaden token klienta, a tryb otwarty nie wraca. Dostep: AGENT_TOKEN w backend/.env "
+                     "albo nowy token (`tokens add`).",
+                     "No client token is left and open mode does not come back. For access use AGENT_TOKEN in "
+                     "backend/.env or add a new token (`tokens add`)."))
         return 0
     print(tr(f"Nie ma tokenu {args.name}.", f"No token {args.name}."), file=sys.stderr)
     return 1

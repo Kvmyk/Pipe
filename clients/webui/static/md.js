@@ -9,6 +9,14 @@
     return node;
   }
 
+  // Znaki sterujace, przelaczniki kierunku pisma i znaki zerowej szerokosci zamienione na widoczne \xNN
+  // (jak backend/core/text.visible) — dla tekstow pokazywanych doslownie przed zatwierdzeniem.
+  const HIDDEN_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+  function visible(text) {
+    return String(text === undefined || text === null ? "" : text)
+      .replace(HIDDEN_CHARS, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+  }
+
   const INLINE = /(`+)([^`]+?)\1|\*\*([^*\n]+?)\*\*|(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<\/?(?:b|strong|i|em|u|code|pre|br)\s*\/?>/g;
 
   function inline(text, parent) {
@@ -125,5 +133,5 @@
     return root;
   }
 
-  window.PipeMd = { render, inline, el, diffBlock };
+  window.PipeMd = { render, inline, el, diffBlock, visible };
 })();

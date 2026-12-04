@@ -196,9 +196,9 @@ class TestLlmHtmlIsPreserved:
         assert "<div>" not in result and "<script>" not in result
         assert_valid_telegram_html(result)
 
-    def test_link_with_attributes_passes_through(self):
+    def test_link_shows_its_real_target(self):
         text = '<a href="https://example.com">link</a>'
-        assert to_telegram_html(text) == text
+        assert to_telegram_html(text) == "link (https://example.com)"
 
 
 class TestMarkdownArtifacts:
