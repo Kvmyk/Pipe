@@ -550,6 +550,16 @@ def _check_arguments(tokens: list[str]) -> Classification:
     low = [t.lower() for t in tokens]
     program = low[0]
 
+    if program == "date":
+        flags = {"-u", "--utc", "--universal", "-R", "--rfc-email", "-I", "-Idate", "-Ihours",
+                 "-Iminutes", "-Iseconds", "-Ins", "-Is", "--iso-8601"}
+        return "safe" if all(t in flags or t.startswith("+") for t in tokens[1:]) else "confirm"
+    if program == "hostname":
+        flags = {"-s", "-f", "-d", "-i", "-I", "-A", "-a", "--short", "--fqdn", "--domain",
+                 "--ip-address", "--all-ip-addresses", "--all-fqdns", "--alias"}
+        return "safe" if all(t in flags for t in tokens[1:]) else "confirm"
+    if program == "sensors":
+        return "safe" if all(t in ("-A", "-f", "-j", "-u", "-v") for t in tokens[1:]) else "confirm"
     if program == "git":
         return _check_git(tokens)
     if program == "find":

@@ -57,3 +57,19 @@ def test_unit_origin(tmp_path, monkeypatch):
 def test_compose_env(monkeypatch):
     monkeypatch.setenv("COMPOSE_FILE", "custom")
     assert autonomy.command_reason("docker compose up")
+
+
+@pytest.mark.parametrize("cmd", [
+    "install -m 4755 a b", "install --mode=2755 a b", "install -m4755 a b",
+    "install -Dm4755 a b", "cp --preserve=mode a b", "cp -ap a b", "ln -s /root/.bashrc /tmp/link",
+])
+def test_permission_changing_operations(cmd):
+    assert autonomy.command_reason(cmd)
+
+
+@pytest.mark.parametrize(("cmd", "expected"), [
+    ("hostname -f", "safe"), ("date -Is", "safe"), ("sensors -j", "safe"),
+    ("date -s tomorrow", "confirm"), ("hostname newname", "confirm"), ("sensors -s", "confirm"),
+])
+def test_read_only_arguments(cmd, expected):
+    assert security.classify_command(cmd) == expected

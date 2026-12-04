@@ -576,6 +576,33 @@ def _files(program: str, tokens: list[str], segment: str, ctx: Context, command:
     args = tokens[1:]
     if ctx.remote:
         return _why("remote")
+    if program == "install":
+        for i, arg in enumerate(args):
+            if arg in ("-m", "--mode"):
+                mode = args[i + 1] if i + 1 < len(args) else ""
+            elif arg.startswith(("-m", "--mode=")):
+                mode = arg[2:] if arg.startswith("-m") else arg.partition("=")[2]
+            elif arg.startswith("-") and arg not in ("-D", "-d", "--"):
+                return _why("unknown")
+            else:
+                continue
+            if not re.fullmatch(r"0?[0-7]{3}", mode) or _chmod_reason(mode):
+                return _why("access")
+    if program == "cp":
+        if any(arg.startswith("-") and arg not in ("--", "-f", "-v", "-i", "-n") for arg in args):
+            return _why("access")
+        for source in _positional(args)[:-1]:
+            try:
+                if os.stat(runtime.to_local(_host(source, ctx))).st_mode & 0o6000:
+                    return _why("access")
+            except OSError:
+                pass
+    if program == "ln":
+        # Rutynowy przypadek to wlaczenie konfiguracji w tym samym katalogu serwera WWW.
+        operands = _positional(args)
+        if (len(operands) != 2 or any(a.startswith("-") and a not in ("-s", "--symbolic", "--") for a in args)
+                or not all(p.startswith("/") and _WEB_CONF.match(os.path.normpath(p)) for p in operands)):
+            return _why("access")
     if program == "rm" and any(a.startswith("-") and not a.startswith("--") and "r" in a.lower() or a == "--recursive"
                                for a in args):
         return _why("delete")
