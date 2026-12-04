@@ -73,3 +73,22 @@ def test_permission_changing_operations(cmd):
 ])
 def test_read_only_arguments(cmd, expected):
     assert security.classify_command(cmd) == expected
+
+
+@pytest.mark.asyncio
+async def test_bounded_streams(monkeypatch):
+    from backend.core import executor
+    monkeypatch.setattr(executor, "MAX_OUTPUT_BYTES", 13)
+    out, err, code = await executor.execute("head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2")
+    assert (out, err, code) == ("\\0" * 13, "\\0" * 13, 0)
+
+
+@pytest.mark.asyncio
+async def test_bounded_file(tmp_path):
+    from backend.core import executor
+    path = tmp_path / "log"
+    path.write_text("abcdefghijk")
+    assert await executor.read_file(str(path), 11) == "abcdefghijk"
+    prefix = await executor.read_file(str(path), 5)
+    assert prefix.startswith("abcde\\n[...")
+    assert "fghijk" not in prefix

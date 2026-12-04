@@ -46,12 +46,8 @@ def checked_local(local: str) -> tuple[str | None, str]:
 async def _read_for_model(session: Session, local: str, host: str) -> str:
     """Tresc pliku dla modelu (po stronie agenta i tak przechodzi przez redakcje sekretow)."""
     try:
-        content = await executor.read_file(local)
+        content = await executor.read_file(local, MAX_READ_CHARS)
         await audit.log_file_read(session.interface, host)
-        if len(content) > MAX_READ_CHARS:
-            content = content[:MAX_READ_CHARS] + tr(
-                f"\n[... plik ma {len(content)} znakow, pokazano poczatek — uzyj tail/grep ...]",
-                f"\n[... the file has {len(content)} characters, showing the beginning — use tail/grep ...]")
         return content if content else tr("(plik jest pusty)", "(the file is empty)")
     except FileNotFoundError:
         return tr(f"Blad: plik nie istnieje: {host}", f"Error: file does not exist: {host}")
