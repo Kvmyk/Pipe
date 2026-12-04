@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from backend.core import autonomy, security
@@ -25,3 +27,33 @@ def test_git_workspace_write(monkeypatch, tmp_path):
     assert not file_ops.workspace_write(ordinary, config)
     assert not file_ops.workspace_write(config, ordinary)
     assert autonomy.path_reason(config)
+
+
+@pytest.mark.parametrize("cmd", [
+    "systemctl enable /tmp/sample.service", "systemctl link sample.service",
+    "systemctl --root=/srv restart sample", "systemctl --runtime enable sample",
+    "docker compose -f sample.yaml up", "docker-compose up --file=sample.yaml",
+    "docker compose --env-file=config pull", "docker compose --project-directory=/tmp start",
+    "docker-compose -fsample.yaml up", "COMPOSE_FILE=config docker compose up",
+])
+def test_service_definition_override(cmd):
+    assert autonomy.command_reason(cmd)
+
+
+def test_unit_origin(tmp_path, monkeypatch):
+    from backend.core import runtime
+    monkeypatch.setattr(runtime, "to_local", lambda path: str(tmp_path / path.lstrip("/")))
+    monkeypatch.setattr(runtime, "to_host", lambda path: "/" + str(path).removeprefix(str(tmp_path) + "/"))
+    monkeypatch.setattr(security, "resolve_local", lambda path: str(Path(path).resolve()))
+    units = tmp_path / "etc/systemd/system"
+    units.mkdir(parents=True)
+    (units / "example.service").symlink_to(tmp_path / "outside")
+    assert autonomy.command_reason("systemctl restart example")
+    (units / "example.service").unlink()
+    (units / "example.service").touch()
+    assert not autonomy.command_reason("systemctl restart example")
+
+
+def test_compose_env(monkeypatch):
+    monkeypatch.setenv("COMPOSE_FILE", "custom")
+    assert autonomy.command_reason("docker compose up")

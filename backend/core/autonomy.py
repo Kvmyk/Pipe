@@ -312,7 +312,7 @@ def _segment_reason(segment: str, ctx: Context, command: str = "", programs: lis
     if program == "crontab":
         return _why("startup")
     if program in ("systemctl", "service"):
-        return _systemctl(tokens)
+        return _systemctl(tokens, ctx)
     if program in ("docker", "docker-compose"):
         return _docker(tokens, segment, ctx)
     if program in _PACKAGE_ROUTINE or program == "aptitude":
@@ -342,7 +342,29 @@ def _segment_reason(segment: str, ctx: Context, command: str = "", programs: lis
     return _why("unknown")
 
 
-def _systemctl(tokens: list[str]) -> str:
+_UNIT_DIRS = ("/etc/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def _untrusted_unit(unit: str) -> bool:
+    name = unit if "." in unit else unit + ".service"
+    names = [name]
+    if "@" in name:
+        names.append(name.split("@", 1)[0] + "@." + name.rsplit(".", 1)[-1])
+    for filename in names:
+        for directory in (*_UNIT_DIRS, "/run/systemd/system", "/run/systemd/transient",
+                          "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late"):
+            local = runtime.to_local(os.path.join(directory, filename))
+            if os.path.lexists(local):
+                try:
+                    resolved = runtime.to_host(security.resolve_local(local))
+                except (OSError, ValueError, RuntimeError):
+                    return True
+                if directory not in _UNIT_DIRS or os.path.dirname(resolved) not in _UNIT_DIRS:
+                    return True
+    return False
+
+
+def _systemctl(tokens: list[str], ctx: Context) -> str:
     program = os.path.basename(tokens[0])
     positional = [t for t in tokens[1:] if not t.startswith("-")]
     if program == "service":
@@ -353,9 +375,11 @@ def _systemctl(tokens: list[str]) -> str:
         if not positional:
             return _why("unknown")
         action, units = positional[0], positional[1:]
-    if action not in _SYSTEMCTL_ROUTINE or any(t in ("--global", "--runtime", "--force", "-f") for t in tokens):
+    if action not in _SYSTEMCTL_ROUTINE or any(t.startswith("-") and t not in ("--now", "--no-block", "--quiet", "-q") for t in tokens):
         return _why("system")
     for unit in units:
+        if "/" in unit or (not ctx.remote and _untrusted_unit(unit)):
+            return _why("system")
         if any(c in unit for c in "*?[") or "@" in unit and unit.split("@", 1)[0].lower() in ("getty", "serial-getty"):
             return _why("outage")
         base = unit.lower().removesuffix(".service")
@@ -381,6 +405,11 @@ def _docker(tokens: list[str], segment: str, ctx: Context) -> str:
     compose = program == "docker-compose" or tokens[1:2] == ["compose"]
     if compose:
         args = tokens[1:] if program == "docker-compose" else tokens[2:]
+        if os.environ.get("COMPOSE_FILE") or any(
+            t.startswith("-f") or t.split("=", 1)[0] in ("--file", "--project-directory", "--env-file")
+            for t in args
+        ):
+            return _why("code")
         sub, flags, rest = "", [], []
         i = 0
         while i < len(args):
